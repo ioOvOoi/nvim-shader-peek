@@ -399,12 +399,31 @@ function M.goto_definition(bufnr)
   return false
 end
 
+local function find_assign_rhs(code)
+  local pos = 1
+  while true do
+    local eq_pos = code:find("=", pos, true)
+    if not eq_pos then
+      return nil
+    end
+    local prev_ch = eq_pos > 1 and code:sub(eq_pos - 1, eq_pos - 1) or ""
+    local next_ch = code:sub(eq_pos + 1, eq_pos + 1)
+    if prev_ch ~= "=" and prev_ch ~= "!" and prev_ch ~= "<" and prev_ch ~= ">" and next_ch ~= "=" then
+      local start, rhs, stop = code:match("^%s*()([^;]-)%s*();", eq_pos + 1)
+      if start then
+        return start, rhs, stop
+      end
+    end
+    pos = eq_pos + 1
+  end
+end
+
 ---F16：极性翻转（1.0 - x <-> x，* -1 <-> * 1），原地写回且可单步 undo。
 ---@param bufnr integer|nil
 ---@return boolean
 function M.flip_polarity(bufnr)
   bufnr = resolve_bufnr(bufnr)
-  if not vim.api.nvim_buf_is_valid(bufnr) then
+  if not vim.api.nvim_buf_is_valid(bufnr) or not vim.bo[bufnr].modifiable then
     return false
   end
   local cursor = vim.api.nvim_win_get_cursor(0)
@@ -415,7 +434,7 @@ function M.flip_polarity(bufnr)
   end
 
   local code = line:gsub("//.*$", "")
-  local start, rhs, stop = code:match("%f[=]=%s*()([^=;]-)%s*();")
+  local start, rhs, stop = find_assign_rhs(code)
   if not start then
     start, rhs, stop = code:match("%f[%w_]return%s+()(.-)%s*();")
   end

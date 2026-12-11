@@ -347,19 +347,31 @@ function M.visual(dir)
 end
 
 local function save_prev(bufnr, mode, lhs)
-  local prev = vim.fn.maparg(lhs, mode, false, true)
-  if type(prev) == "table" and prev.rhs and prev.rhs ~= "" and not prev.callback then
-    return { rhs = prev.rhs, noremap = prev.noremap == 1, expr = prev.expr == 1, silent = prev.silent == 1, desc = prev.desc }
+  local prev = vim.api.nvim_buf_call(bufnr, function()
+    return vim.fn.maparg(lhs, mode, false, true)
+  end)
+  if type(prev) == "table" and prev.buffer == 1 and (prev.callback ~= nil or prev.rhs ~= nil) then
+    return {
+      callback = prev.callback,
+      rhs = prev.rhs,
+      expr = prev.expr,
+      silent = prev.silent,
+      nowait = prev.nowait,
+      noremap = prev.noremap,
+      desc = prev.desc,
+    }
   end
   return nil
 end
 
 local function restore_prev(bufnr, mode, lhs, prev)
-  if prev and prev.rhs then
-    vim.api.nvim_buf_set_keymap(bufnr, mode, lhs, prev.rhs, {
-      noremap = prev.noremap,
-      expr = prev.expr,
-      silent = prev.silent,
+  if prev and (prev.callback ~= nil or prev.rhs ~= nil) then
+    vim.keymap.set(mode, lhs, prev.callback or prev.rhs, {
+      buffer = bufnr,
+      silent = prev.silent == 1,
+      expr = prev.expr == 1,
+      nowait = prev.nowait == 1,
+      remap = prev.noremap == 0,
       desc = prev.desc,
     })
   else
