@@ -63,12 +63,14 @@ describe("shader-peek.refactor", function()
       vim.api.nvim_win_set_cursor(0, { 4, 13 }) -- RIM_POWER
       assert.is_true(refactor.goto_definition(buf))
       local pos1 = vim.api.nvim_win_get_cursor(0)
-      eq(1, pos1[1])
+      eq({ 1, 8 }, pos1)
+      vim.cmd("normal! ``")
+      eq({ 4, 13 }, vim.api.nvim_win_get_cursor(0))
 
       vim.api.nvim_win_set_cursor(0, { 5, 14 }) -- BASE_BIAS
       assert.is_true(refactor.goto_definition(buf))
       local pos2 = vim.api.nvim_win_get_cursor(0)
-      eq(2, pos2[1])
+      eq({ 2, 19 }, pos2)
     end)
   end)
 
@@ -77,6 +79,7 @@ describe("shader-peek.refactor", function()
       local buf = new_buf({
         "float inv = 1.0 - roughness;",
         "float dir = normal.y * -1.0;",
+        "float fade = 1 - (x + y);",
       }, "hlsl")
 
       vim.api.nvim_win_set_cursor(0, { 1, 12 })
@@ -94,6 +97,12 @@ describe("shader-peek.refactor", function()
       vim.o.undolevels = vim.o.undolevels
       assert.is_true(refactor.flip_polarity(buf))
       eq("float dir = normal.y * -1.0;", vim.api.nvim_buf_get_lines(buf, 1, 2, false)[1])
+
+      vim.api.nvim_win_set_cursor(0, { 3, 13 })
+      assert.is_true(refactor.flip_polarity(buf))
+      eq("float fade = x + y;", vim.api.nvim_buf_get_lines(buf, 2, 3, false)[1])
+      assert.is_true(refactor.flip_polarity(buf))
+      eq("float fade = 1.0 - (x + y);", vim.api.nvim_buf_get_lines(buf, 2, 3, false)[1])
     end)
   end)
 
@@ -133,16 +142,20 @@ describe("shader-peek.refactor", function()
 
     it("uses const instead of static const for glsl", function()
       local buf = new_buf({
+        "#version 450",
+        "/* 0.25 */",
         "void main() {",
         "  float a = 0.25;",
         "  float b = 0.25;",
         "}",
       }, "glsl")
-      vim.api.nvim_win_set_cursor(0, { 2, 12 })
+      vim.api.nvim_win_set_cursor(0, { 4, 12 })
       local ok = refactor.extract_const(buf, { name = "STEP_SIZE" })
       assert.is_true(ok)
       local after = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-      eq("const float STEP_SIZE = 0.25;", after[1])
+      eq("#version 450", after[1])
+      eq("const float STEP_SIZE = 0.25;", after[2])
+      eq("/* 0.25 */", after[3])
     end)
   end)
 
@@ -154,6 +167,7 @@ describe("shader-peek.refactor", function()
         "float unchanged = 0.50;",
       }
       local buf = new_buf({
+        "// 新行不会改变后续常量的站点配对",
         "float width = 0.08;",
         "float bias = 0.20;",
         "float unchanged = 0.50;",
@@ -161,17 +175,17 @@ describe("shader-peek.refactor", function()
 
       local items = refactor.pre_save_diff(buf, { baseline_lines = baseline })
       eq(2, #items)
-      eq(1, items[1].lnum)
-      assert.truthy(items[1].text:find("0.05", 1, true))
-      assert.truthy(items[1].text:find("0.08", 1, true))
-      eq(2, items[2].lnum)
+      eq(2, items[1].lnum)
+      assert.truthy(items[1].text:find("0.05 → 0.08", 1, true))
+      eq(3, items[2].lnum)
       assert.truthy(items[2].text:find("0.10", 1, true))
       assert.truthy(items[2].text:find("0.20", 1, true))
 
       local qf = vim.fn.getqflist()
       eq(2, #qf)
-      eq(1, qf[1].lnum)
-      eq(2, qf[2].lnum)
+      eq(2, qf[1].lnum)
+      eq(3, qf[2].lnum)
+      eq(items[1].text, qf[1].text)
     end)
   end)
 end)
@@ -230,11 +244,33 @@ describe("shader-peek.ledger (F28)", function()
 
     ledger.clear(buf)
   end)
+
+  it("tracks a moved site and removes an earlier edit to that same site", function()
+    local initial = { "float a = 0.05; float b = 0.20;" }
+    local buf = new_buf(initial, "hlsl")
+    for _, change in ipairs({ { "0.05", "0.25" }, { "0.25", "0.125" } }) do
+      vim.api.nvim_buf_set_text(buf, 0, 10, 0, 14, { change[2] })
+      ledger.record(buf, { row = 0, col_start = 10, old_text = change[1], new_text = change[2] })
+    end
+    vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "// 移动后的常量" })
+    assert.is_true(ledger.rollback(buf, 1))
+    assert.is_true(ledger.rollback(buf, 1))
+    eq(initial, vim.api.nvim_buf_get_lines(buf, 1, -1, false))
+    eq(initial, ledger.get_snapshot(buf))
+    vim.api.nvim_buf_delete(buf, { force = true })
+    eq(nil, ledger.get_snapshot(buf))
+  end)
 end)
 
 describe("shader-peek.include (F29)", function()
+  local tmp
+  after_each(function()
+    if tmp then
+      vim.fn.delete(tmp, "rf")
+    end
+  end)
   it("scans direct and transitive #include dependents and exported symbol references", function()
-    local tmp = vim.fn.tempname()
+    tmp = vim.fs.joinpath(vim.uv.cwd(), "tests", ".include-" .. vim.fs.basename(vim.fn.tempname()))
     vim.fn.mkdir(tmp .. "/sub", "p")
 
     local common_hlsli = tmp .. "/common.hlsli"
@@ -259,6 +295,9 @@ describe("shader-peek.include (F29)", function()
     }, mat_hlsl)
 
     vim.fn.writefile({
+      '/*',
+      '#include "common.hlsli"',
+      '*/',
       "float4 other() { return float4(1, 0, 0, 1); }",
     }, unrelated_hlsl)
 
@@ -277,7 +316,5 @@ describe("shader-peek.include (F29)", function()
     assert.is_not_nil(imp)
     eq("SHARED_GAMMA", imp.symbol)
     eq(1, #imp.files)
-
-    vim.fn.delete(tmp, "rf")
   end)
 end)

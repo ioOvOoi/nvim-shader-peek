@@ -92,7 +92,9 @@ end
 ---@return string
 local function strip_comments(lines)
   local text = table.concat(lines, "\n")
-  text = text:gsub("/%*.-%*/", " ")
+  text = text:gsub("/%*.-%*/", function(comment)
+    return (comment:gsub("[^\n]", " "))
+  end)
   text = text:gsub("//[^\n]*", "")
   return text
 end
@@ -176,13 +178,6 @@ local function resolve_include_target(from_file, inc_path, root_dir, key_to_path
   if key_to_path[cand2] then
     return cand2
   end
-  local suffix = "/" .. vim.fs.normalize(inc_path):gsub("^%./", "")
-  local suffix_lower = (vim.fn.has("win32") == 1 or vim.fn.has("win64") == 1) and suffix:lower() or suffix
-  for k, _ in pairs(key_to_path) do
-    if k:sub(-#suffix_lower) == suffix_lower then
-      return k
-    end
-  end
   return nil
 end
 
@@ -227,11 +222,10 @@ function M.scan_includes(bufnr, root_dir)
   local dependents = {}
   for _, f in ipairs(all_files) do
     local fk = path_key(f)
-    local lines = read_file_lines(f, fk)
+    local lines = vim.split(strip_comments(read_file_lines(f, fk)), "\n", { plain = true })
     for _, line in ipairs(lines) do
-      local no_cmt = line:gsub("//.*$", "")
-      local inc = no_cmt:match('^%s*#%s*include%s*"([^"]+)"')
-        or no_cmt:match("^%s*#%s*include%s*<([^>]+)>")
+      local inc = line:match('^%s*#%s*include%s*"([^"]+)"')
+        or line:match("^%s*#%s*include%s*<([^>]+)>")
       if inc then
         local target_k = resolve_include_target(f, inc, effective_root, key_to_path)
         if target_k and target_k ~= fk then
@@ -267,7 +261,7 @@ function M.scan_includes(bufnr, root_dir)
 
   -- 统计当前文件导出符号在各引用文件中的出现情况
   local cur_lines = read_file_lines(cur_path, cur_key)
-  local exported = extract_exported_symbols(cur_lines)
+  local exported = extract_exported_symbols(vim.split(strip_comments(cur_lines), "\n", { plain = true }))
   local symbols = {}
   for _, sym in ipairs(exported) do
     symbols[sym] = {}
@@ -275,7 +269,11 @@ function M.scan_includes(bufnr, root_dir)
 
   for _, f in ipairs(files) do
     local fk = path_key(f)
-    local stripped = strip_comments(read_file_lines(f, fk))
+    local source = vim.split(strip_comments(read_file_lines(f, fk)), "\n", { plain = true })
+    for row, line in ipairs(source) do
+      source[row] = line:match("^%s*#%s*include%s") and "" or line:gsub('%b""', " ")
+    end
+    local stripped = table.concat(source, "\n")
     for _, sym in ipairs(exported) do
       if text_references_symbol(stripped, sym) then
         symbols[sym][#symbols[sym] + 1] = f
@@ -302,8 +300,12 @@ function M.impact_for_line(bufnr, row, root_dir)
   if row == nil then
     row = vim.api.nvim_win_get_cursor(0)[1] - 1
   end
-  local line = vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1]
-  local sym = extract_symbol_from_line(line)
+  if row < 0 or row >= vim.api.nvim_buf_line_count(bufnr) then
+    return nil
+  end
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local clean = vim.split(strip_comments(lines), "\n", { plain = true })
+  local sym = extract_symbol_from_line(clean[row + 1])
   if not sym then
     return nil
   end

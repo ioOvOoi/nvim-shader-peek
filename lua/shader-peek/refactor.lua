@@ -32,35 +32,53 @@ local function sort_items(items)
   return items
 end
 
+local function mask_text(text)
+  return (text:gsub("[^\n]", " "))
+end
+
+local function source_lines(bufnr)
+  local source = table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\n")
+  source = source:gsub("/%*.-%*/", mask_text):gsub("//[^\n]*", mask_text):gsub('%b""', mask_text)
+  return vim.split(source, "\n", { plain = true })
+end
+
 local function scan_literal_fallback(bufnr, text_filter)
-  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   local out = {}
-  local pat = text_filter and vim.pesc(text_filter) or "[+-]?%d*%.?%d+[fFhH]?"
-  for r, line in ipairs(lines) do
-    local cleaned = line:gsub("//.*$", "")
-    local init = 1
-    while true do
-      local s, e = cleaned:find(pat, init)
-      if not s then
-        break
+  local eval = require("shader-peek.eval")
+  for r, line in ipairs(source_lines(bufnr)) do
+    if not line:match("^%s*#") or line:match("^%s*#%s*define%s") then
+      local init = 1
+      while true do
+        local s, e = line:find("%f[%d.]%d*%.?%d+", init)
+        if not s then
+          break
+        end
+        local tail = line:sub(e + 1)
+        local exponent = tail:match("^[eE][+-]?%d+") or ""
+        e = e + #exponent
+        local suffix = line:sub(e + 1, e + 1)
+        if suffix:match("[fFhH]") then
+          e = e + 1
+        end
+        local prev, next_char = line:sub(s - 1, s - 1), line:sub(e + 1, e + 1)
+        local matched = line:sub(s, e)
+        if not prev:match("[%w_.]") and not next_char:match("[%w_.]")
+          and (not text_filter or matched == text_filter) then
+          local parsed = eval.parse_number_literal(matched)
+          if parsed.ok then
+            out[#out + 1] = {
+              kind = "scalar",
+              row = r - 1,
+              end_row = r - 1,
+              col_start = s - 1,
+              col_end = e,
+              value = parsed.value,
+              meta = { text = matched, is_int = parsed.is_int },
+            }
+          end
+        end
+        init = e + 1
       end
-      local matched = cleaned:sub(s, e)
-      local prev_ch = s > 1 and cleaned:sub(s - 1, s - 1) or ""
-      local next_ch = e < #cleaned and cleaned:sub(e + 1, e + 1) or ""
-      local prev_ok = prev_ch == "" or not prev_ch:match("[%w_%.]")
-      local next_ok = next_ch == "" or not next_ch:match("[%w_%.]")
-      if prev_ok and next_ok and matched:match("%d") then
-        out[#out + 1] = {
-          kind = "scalar",
-          row = r - 1,
-          end_row = r - 1,
-          col_start = s - 1,
-          col_end = e,
-          value = tonumber((matched:gsub("[fFhH]$", ""))),
-          meta = { text = matched },
-        }
-      end
-      init = e + 1
     end
   end
   return out
@@ -127,12 +145,15 @@ end
 function M.count_same_map(bufnr)
   bufnr = resolve_bufnr(bufnr)
   local parse = require_opt("shader-peek.parse")
-  if not parse or not vim.api.nvim_buf_is_valid(bufnr) then
+  if not vim.api.nvim_buf_is_valid(bufnr) then
     return {}
   end
-  local ok, items = pcall(parse.scan, bufnr)
-  if not ok or type(items) ~= "table" then
-    return {}
+  local items
+  if parse and parse.health(bufnr) then
+    local ok, parsed = pcall(parse.scan, bufnr)
+    items = ok and parsed or {}
+  else
+    items = scan_literal_fallback(bufnr)
   end
 
   local map = {}
@@ -315,21 +336,13 @@ end
 ---@param name string
 ---@return integer|nil row, integer|nil col
 local function find_symbol_def(bufnr, name)
-  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  for i, line in ipairs(lines) do
-    local cleaned = line:gsub("//.*$", "")
-    local _, def_end = cleaned:find("^%s*#%s*define%s+" .. vim.pesc(name) .. "%f[^%w_]")
-    if def_end then
-      local col = (cleaned:find(name, 1, true) or 1) - 1
-      return i - 1, col
-    end
-    local _, const_end = cleaned:find("^%s*static%s+const%s+[%w_<>]+%s+" .. vim.pesc(name) .. "%f[^%w_]")
-    if not const_end then
-      _, const_end = cleaned:find("^%s*const%s+[%w_<>]+%s+" .. vim.pesc(name) .. "%f[^%w_]")
-    end
-    if const_end then
-      local col = (cleaned:find(name, 1, true) or 1) - 1
-      return i - 1, col
+  local target = "()" .. vim.pesc(name) .. "%f[^%w_]"
+  for i, line in ipairs(source_lines(bufnr)) do
+    local pos = line:match("^%s*#%s*define%s+" .. target)
+      or line:match("^%s*static%s+const%s+[%w_<>]+%s+" .. target)
+      or line:match("^%s*const%s+[%w_<>]+%s+" .. target)
+    if pos then
+      return i - 1, pos - 1
     end
   end
   return nil, nil
@@ -401,53 +414,40 @@ function M.flip_polarity(bufnr)
     return false
   end
 
-  -- 1. 匹配 1.0 - x / 1.0f - x / 1 - x（支持括号或成员/函数表达式）
-  local s1, e1, inner1 = line:find("(1%.0?[fFhH]?%s*%-%s*(%b()))")
-  if s1 then
-    local unwrapped = inner1:sub(2, -2)
-    vim.api.nvim_buf_set_text(bufnr, row, s1 - 1, row, e1, { unwrapped })
-    return true
+  local code = line:gsub("//.*$", "")
+  local start, rhs, stop = code:match("%f[=]=%s*()([^=;]-)%s*();")
+  if not start then
+    start, rhs, stop = code:match("%f[%w_]return%s+()(.-)%s*();")
   end
-  local s2, e2, expr2 = line:find("1%.0?[fFhH]?%s*%-%s*([%a_][%w_%.%(%)]*)")
-  if s2 then
-    vim.api.nvim_buf_set_text(bufnr, row, s2 - 1, row, e2, { expr2 })
-    return true
+  local number = "%d+%.?%d*[fFhH]?"
+  local function is_one(text)
+    return text and tonumber((text:gsub("[fFhH]$", ""))) == 1
   end
-
-  -- 2. 匹配 * (-1) / * -1 -> * 1（保留 1.0/1.0f 格式）
-  local sn1, en1, num_n1 = line:find("%*%s*%(%s*%-(1%.?0?[fFhH]?)%s*%)")
-  if sn1 then
-    vim.api.nvim_buf_set_text(bufnr, row, sn1 - 1, row, en1, { "* " .. num_n1 })
-    return true
-  end
-  local sn2, en2, num_n2 = line:find("%*%s*%-(1%.?0?[fFhH]?)%f[^%w_%.]")
-  if sn2 then
-    vim.api.nvim_buf_set_text(bufnr, row, sn2 - 1, row, en2, { "* " .. num_n2 })
+  local function replace(first, last, text)
+    vim.api.nvim_buf_set_text(bufnr, row, first - 1, row, last - 1, { text })
     return true
   end
 
-  -- 3. 匹配 * 1 / * 1.0 -> * -1 / * -1.0
-  local sp1, ep1, num_p1 = line:find("%*%s*(1%.?0?[fFhH]?)%f[^%w_%.]")
-  if sp1 then
-    vim.api.nvim_buf_set_text(bufnr, row, sp1 - 1, row, ep1, { "* -" .. num_p1 })
-    return true
-  end
-
-  -- 4. 无极性修饰的赋值/return 表达式外包 1.0 - ...
-  local eq_s, eq_e, rhs = line:find("=%s*(.-)%s*;")
-  if not eq_s then
-    eq_s, eq_e, rhs = line:find("return%s+(.-)%s*;")
-  end
-  if eq_s and rhs and rhs ~= "" then
-    local val_start = line:find(rhs, eq_s, true)
-    if val_start then
-      local val_end = val_start + #rhs - 1
-      local wrapped = rhs:find("[%+%-%s]") and ("1.0 - (" .. rhs .. ")") or ("1.0 - " .. rhs)
-      vim.api.nvim_buf_set_text(bufnr, row, val_start - 1, row, val_end, { wrapped })
-      return true
+  if start and rhs ~= "" then
+    local lhs, operand = rhs:match("^(" .. number .. ")%s*%-%s*(.+)$")
+    if is_one(lhs) then
+      local inner = operand:match("^(%b())$")
+      return replace(start, stop, inner and inner:sub(2, -2) or operand)
     end
   end
 
+  local first, sign, factor, last = code:match("%*%s*()(-?)(" .. number .. ")()%f[^%w_%.]")
+  if not is_one(factor) then
+    first, sign, factor, last = code:match("%*%s*%(%s*()(-?)(" .. number .. ")()%s*%)")
+  end
+  if is_one(factor) then
+    return replace(first, last, sign == "-" and factor or "-" .. factor)
+  end
+
+  if start and rhs ~= "" then
+    local atomic = rhs:match("^[%a_][%w_%.]*$") or rhs:match("^%b()$")
+    return replace(start, stop, "1.0 - " .. (atomic and rhs or "(" .. rhs .. ")"))
+  end
   return false
 end
 
@@ -506,7 +506,32 @@ local function apply_extract(bufnr, target_text, selected_sites, const_name)
     return false
   end
 
-  local sites = vim.deepcopy(selected_sites)
+  if not vim.api.nvim_buf_is_loaded(bufnr) or not vim.bo[bufnr].modifiable
+    or not const_name:match("^[%a_][%w_]*$") then
+    return false
+  end
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local name_pattern = "%f[%w_]" .. vim.pesc(const_name) .. "%f[^%w_]"
+  for _, line in ipairs(lines) do
+    if line:find(name_pattern) then
+      return false
+    end
+  end
+
+  local sites = {}
+  local seen = {}
+  for _, site in ipairs(selected_sites) do
+    local line = lines[site.row + 1]
+    if not line or (site.end_row or site.row) ~= site.row
+      or line:sub(site.col_start + 1, site.col_end) ~= target_text then
+      return false
+    end
+    local key = site.row .. ":" .. site.col_start
+    if not seen[key] then
+      seen[key] = true
+      sites[#sites + 1] = site
+    end
+  end
   table.sort(sites, function(a, b)
     if a.row ~= b.row then
       return a.row > b.row
@@ -521,6 +546,42 @@ local function apply_extract(bufnr, target_text, selected_sites, const_name)
   local ft = vim.bo[bufnr].filetype
   local prefix = (ft == "glsl" or ft == "gdshader") and "const" or "static const"
   local decl_line = string.format("%s %s %s = %s;", prefix, ty, const_name, target_text)
+  local insert_row = find_decl_insert_row(bufnr, min_row)
+  if ft == "shaderlab" then
+    -- ShaderLab 只允许在同一个嵌入程序块内共享这条声明。
+    local program_start
+    local count = 0
+    for row, line in ipairs(lines) do
+      local tag = vim.trim(line:gsub("//.*$", ""))
+      if tag == "CGPROGRAM" or tag == "HLSLPROGRAM" or tag == "CGINCLUDE" or tag == "HLSLINCLUDE" then
+        program_start = row
+      elseif tag == "ENDCG" or tag == "ENDHLSL" then
+        program_start = nil
+      end
+      if row == min_row + 1 then
+        if not program_start then
+          return false
+        end
+        insert_row = program_start
+      end
+      while sites[#sites - count] and sites[#sites - count].row == row - 1 do
+        if program_start ~= insert_row then
+          return false
+        end
+        count = count + 1
+      end
+      if count == #sites then
+        break
+      end
+    end
+  elseif ft == "glsl" then
+    -- #version 必须保留为第一条指令。
+    for row = 1, min_row do
+      if lines[row]:match("^%s*#%s*version%s") then
+        insert_row = math.max(insert_row, row)
+      end
+    end
+  end
 
   for i, s in ipairs(sites) do
     if i > 1 then
@@ -536,7 +597,6 @@ local function apply_extract(bufnr, target_text, selected_sites, const_name)
     )
   end
 
-  local insert_row = find_decl_insert_row(bufnr, min_row)
   pcall(vim.cmd, "undojoin")
   vim.api.nvim_buf_set_lines(bufnr, insert_row, insert_row, false, { decl_line })
   return true
@@ -557,7 +617,7 @@ function M.extract_const(bufnr, opts)
   local cursor = vim.api.nvim_win_get_cursor(0)
   local row, col = cursor[1] - 1, cursor[2]
   local target_text = opts.text or resolve_text_at_cursor(bufnr, row, col)
-  if not target_text or target_text == "" then
+  if not target_text or not require("shader-peek.eval").parse_number_literal(target_text).ok then
     return false
   end
 
@@ -587,6 +647,7 @@ function M.extract_const(bufnr, opts)
   end
 
   -- 交互模式：弹出浮窗预览所有站点并允许 <Space> 勾选 / <CR> 确认 / q|<Esc> 取消
+  local changedtick = vim.api.nvim_buf_get_changedtick(bufnr)
   local checked = {}
   for i = 1, #all_sites do
     checked[i] = true
@@ -656,8 +717,11 @@ function M.extract_const(bufnr, opts)
       return
     end
     vim.ui.input({ prompt = "Constant name: ", default = "SHADER_CONST" }, function(input)
-      if input and vim.trim(input) ~= "" then
-        apply_extract(bufnr, target_text, selected, vim.trim(input))
+      if input and vim.api.nvim_buf_is_loaded(bufnr) then
+        if vim.api.nvim_buf_get_changedtick(bufnr) ~= changedtick
+          or not apply_extract(bufnr, target_text, selected, vim.trim(input)) then
+          vim.notify("shader-peek: 无法应用提取，请检查常量名和预览站点", vim.log.levels.WARN)
+        end
       end
     end)
   end, map_opts)
@@ -703,62 +767,84 @@ function M.pre_save_diff(bufnr, opts)
   opts = opts or {}
 
   local ledger = require_opt("shader-peek.ledger")
-  local baseline = opts.baseline_lines or (ledger and ledger.get_snapshot and ledger.get_snapshot(bufnr))
+  local baseline = opts.baseline_lines or (ledger and ledger.get_snapshot(bufnr))
+  local filename = vim.api.nvim_buf_get_name(bufnr)
+  if not baseline and filename ~= "" and vim.fn.filereadable(filename) == 1 then
+    baseline = vim.fn.readfile(filename)
+  end
   if type(baseline) ~= "table" then
     vim.fn.setqflist({}, "r")
     return {}
   end
 
-  local parse = require_opt("shader-peek.parse")
-  if not parse then
-    return {}
+  local function sites_by_line(buf)
+    local by_line = {}
+    for _, sites in pairs(M.count_same_map(buf)) do
+      for _, site in ipairs(sites) do
+        if (site.end_row or site.row) == site.row then
+          local row = site.row + 1
+          by_line[row] = by_line[row] or {}
+          by_line[row][#by_line[row] + 1] = site
+        end
+      end
+    end
+    for _, sites in pairs(by_line) do
+      sort_items(sites)
+    end
+    return by_line
   end
 
-  local ft = vim.bo[bufnr].filetype
   local tmp_buf = vim.api.nvim_create_buf(false, true)
   vim.api.nvim_buf_set_lines(tmp_buf, 0, -1, false, baseline)
-  vim.bo[tmp_buf].filetype = ft
-  local ok_b, base_items = pcall(parse.scan, tmp_buf)
+  vim.bo[tmp_buf].filetype = vim.bo[bufnr].filetype
+  local old_sites = sites_by_line(tmp_buf)
   vim.api.nvim_buf_delete(tmp_buf, { force = true })
-  if not ok_b or type(base_items) ~= "table" then
-    base_items = {}
-  end
+  local new_sites = sites_by_line(bufnr)
+  local current = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
 
-  local ok_c, cur_items = pcall(parse.scan, bufnr)
-  if not ok_c or type(cur_items) ~= "table" then
-    cur_items = {}
-  end
-
-  local base_by_row = {}
-  for _, item in ipairs(base_items) do
-    base_by_row[item.row] = base_by_row[item.row] or {}
-    base_by_row[item.row][#base_by_row[item.row] + 1] = item
-  end
-  local cur_by_row = {}
-  for _, item in ipairs(cur_items) do
-    cur_by_row[item.row] = cur_by_row[item.row] or {}
-    cur_by_row[item.row][#cur_by_row[item.row] + 1] = item
+  -- 只比对差异块内结构一致的行，避免插入行后把不同站点配成一对。
+  local function line_shape(line, sites)
+    local parts, col = {}, 0
+    for _, site in ipairs(sites) do
+      parts[#parts + 1] = line:sub(col + 1, site.col_start)
+      col = site.col_end
+    end
+    parts[#parts + 1] = line:sub(col + 1)
+    return table.concat(parts, "\0")
   end
 
   local qf_items = {}
-  for row, cur_list in pairs(cur_by_row) do
-    local base_list = base_by_row[row] or {}
-    for idx, cur_item in ipairs(cur_list) do
-      local base_item = base_list[idx]
-      local cur_meta = cur_item.meta or {}
-      local base_meta = base_item and base_item.meta or {}
-      local old_t = base_meta.text
-      local new_t = cur_meta.text
-      if old_t and new_t and old_t ~= new_t then
-        local bar = format_scalar_bar(cur_item)
-        qf_items[#qf_items + 1] = {
-          bufnr = bufnr,
-          lnum = cur_item.row + 1,
-          col = cur_item.col_start + 1,
-          text = string.format("%s -> %s  [%s]", old_t, new_t, bar),
-          old_text = old_t,
-          new_text = new_t,
-        }
+  local diff = vim.text and vim.text.diff or vim.diff
+  local hunks = diff(table.concat(baseline, "\n") .. "\n", table.concat(current, "\n") .. "\n", {
+    result_type = "indices",
+  })
+  for _, hunk in ipairs(hunks) do
+    local by_shape = {}
+    for row = hunk[1], hunk[1] + hunk[2] - 1 do
+      if old_sites[row] then
+        local shape = line_shape(baseline[row], old_sites[row])
+        by_shape[shape] = by_shape[shape] == nil and old_sites[row] or false
+      end
+    end
+    for row = hunk[3], hunk[3] + hunk[4] - 1 do
+      local sites = new_sites[row]
+      local shape = sites and line_shape(current[row], sites)
+      local previous = shape and by_shape[shape]
+      if previous then
+        by_shape[shape] = nil
+        for i, site in ipairs(sites) do
+          local old_t, new_t = previous[i].meta.text, site.meta.text
+          if old_t ~= new_t then
+            qf_items[#qf_items + 1] = {
+              bufnr = bufnr,
+              lnum = row,
+              col = site.col_start + 1,
+              text = string.format("%s → %s  [%s]", old_t, new_t, format_scalar_bar(site)),
+              old_text = old_t,
+              new_text = new_t,
+            }
+          end
+        end
       end
     end
   end

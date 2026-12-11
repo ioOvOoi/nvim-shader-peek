@@ -12,6 +12,7 @@ local M = {}
 
 ---@type table<integer, { snapshot: string[]|nil, entries: ShaderPeek.LedgerEntry[] }>
 local store = {}
+local ns = vim.api.nvim_create_namespace("shader_peek_ledger")
 
 local function resolve_bufnr(bufnr)
   if bufnr == nil or bufnr == 0 then
@@ -23,6 +24,13 @@ end
 local function ensure_bucket(bufnr)
   if not store[bufnr] then
     store[bufnr] = { snapshot = nil, entries = {} }
+    vim.api.nvim_create_autocmd({ "BufDelete", "BufWipeout" }, {
+      buffer = bufnr,
+      once = true,
+      callback = function()
+        M.clear(bufnr)
+      end,
+    })
   end
   return store[bufnr]
 end
@@ -111,6 +119,11 @@ function M.record(bufnr, entry)
     col_end = col_end,
     time = tonumber(entry.time) or os.time(),
   }
+  item.mark = vim.api.nvim_buf_set_extmark(bufnr, ns, item.row, item.col_start, {
+    end_col = item.col_start + #new_text,
+    right_gravity = false,
+    end_right_gravity = true,
+  })
   bucket.entries[#bucket.entries + 1] = item
   return item
 end
@@ -124,38 +137,15 @@ function M.list(bufnr)
   if not bucket then
     return {}
   end
-  return vim.deepcopy(bucket.entries)
-end
-
----在目标行中定位 new_text 的起始 0-indexed 列；优先精确位置，其次取离 col_start 最近的匹配。
----@param line string
----@param new_text string
----@param expected_col integer
----@return integer|nil
-local function find_target_col(line, new_text, expected_col)
-  if new_text == "" then
-    return nil
-  end
-  if line:sub(expected_col + 1, expected_col + #new_text) == new_text then
-    return expected_col
-  end
-  local best_cs = nil
-  local best_dist = math.huge
-  local init = 1
-  while true do
-    local s = line:find(new_text, init, true)
-    if not s then
-      break
+  local entries = vim.deepcopy(bucket.entries)
+  for _, entry in ipairs(entries) do
+    local mark = vim.api.nvim_buf_get_extmark_by_id(bufnr, ns, entry.mark, { details = true })
+    if mark[1] then
+      entry.row, entry.col_start, entry.col_end = mark[1], mark[2], mark[3].end_col
     end
-    local cs = s - 1
-    local dist = math.abs(cs - expected_col)
-    if dist < best_dist then
-      best_dist = dist
-      best_cs = cs
-    end
-    init = s + 1
+    entry.mark = nil
   end
-  return best_cs
+  return entries
 end
 
 ---精准回退指定索引的台账条目（1-indexed）。
@@ -176,31 +166,36 @@ function M.rollback(bufnr, index)
     return false
   end
 
-  local row = entry.row
-  local line_count = vim.api.nvim_buf_line_count(bufnr)
-  if row < 0 or row >= line_count then
-    return false
-  end
-  local line = vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1] or ""
-  local cs = find_target_col(line, entry.new_text, entry.col_start)
-  if not cs then
+  local mark = vim.api.nvim_buf_get_extmark_by_id(bufnr, ns, entry.mark, { details = true })
+  local row, col, details = unpack(mark)
+  if not details or details.end_row ~= row or not vim.bo[bufnr].modifiable then
     return false
   end
 
-  local ce = cs + #entry.new_text
-  vim.api.nvim_buf_set_text(bufnr, row, cs, row, ce, { entry.old_text })
-
-  -- 同步修正同一行位于该站点之后的其它台账条目列偏移
-  local delta = #entry.old_text - #entry.new_text
-  if delta ~= 0 then
-    for i, other in ipairs(bucket.entries) do
-      if i ~= index and other.row == row and other.col_start > cs then
-        other.col_start = other.col_start + delta
-        other.col_end = other.col_end + delta
+  -- 如果同一站点还有后续改动，保留当前值并传递回退基线。
+  local successor
+  for i = index + 1, #bucket.entries do
+    local other = bucket.entries[i]
+    local pos = vim.api.nvim_buf_get_extmark_by_id(bufnr, ns, other.mark, { details = true })
+    if pos[1] == row and pos[2] == col and pos[3].end_row == row and pos[3].end_col == details.end_col then
+      if other.old_text ~= entry.new_text then
+        return false
       end
+      successor = other
+      break
     end
   end
+  if successor then
+    successor.old_text = entry.old_text
+  else
+    local current = vim.api.nvim_buf_get_text(bufnr, row, col, row, details.end_col, {})[1]
+    if current ~= entry.new_text then
+      return false
+    end
+    vim.api.nvim_buf_set_text(bufnr, row, col, row, details.end_col, { entry.old_text })
+  end
 
+  vim.api.nvim_buf_del_extmark(bufnr, ns, entry.mark)
   table.remove(bucket.entries, index)
   return true
 end
@@ -306,6 +301,9 @@ end
 function M.clear(bufnr)
   bufnr = resolve_bufnr(bufnr)
   store[bufnr] = nil
+  if vim.api.nvim_buf_is_loaded(bufnr) then
+    vim.api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
+  end
 end
 
 return M
