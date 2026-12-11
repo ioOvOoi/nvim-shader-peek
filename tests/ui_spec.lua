@@ -602,4 +602,64 @@ describe("shader-peek UI", function()
     local hl = vim.api.nvim_get_hl(0, { name = "ShaderPeekResult", link = false })
     assert.is_truthy(hl.fg or hl.bg, "ShaderPeekResult 必须重新有 fg 或 bg")
   end)
+
+  it("applies Reinhard tonemapping and linear_to_srgb to swatch_chunks", function()
+    local sp = require("shader-peek")
+    package.loaded["shader-peek.parse"] = {
+      health = function()
+        return true
+      end,
+      scan = function()
+        return {
+          {
+            kind = "color",
+            row = 0,
+            col_start = 11,
+            col_end = 31,
+            value = { 4.0, 2.0, 0.0, 1.0 },
+            meta = { width = 4 },
+          },
+          {
+            kind = "color",
+            row = 1,
+            col_start = 11,
+            col_end = 31,
+            value = { 1.0, 0.5, 0.2, 1.0 },
+            meta = { width = 4 },
+          },
+        }
+      end,
+    }
+
+    local buf = new_buf({
+      "float4 h = float4(4.0, 2.0, 0.0, 1.0);",
+      "float4 c = float4(1.0, 0.5, 0.2, 1.0);",
+    }, "hlsl")
+
+    -- auto/linear 模式：HDR 走 Reinhard + linear_to_srgb；普通色走 linear_to_srgb
+    sp.setup({ color_space = "auto" })
+    sp.render_now(buf, "full")
+    local marks = vim.api.nvim_buf_get_extmarks(buf, sp.ns(), 0, -1, { details = true })
+    local inline_groups = {}
+    for _, m in ipairs(marks) do
+      if m[4].virt_text_pos == "inline" then
+        inline_groups[m[2]] = m[4].virt_text[1][2]
+      end
+    end
+    assert.are_not.equal("ShaderPeekMock_ffff00", inline_groups[0])
+    eq("ShaderPeekMock_ffbc7c", inline_groups[1])
+
+    -- srgb 模式：跳过 linear_to_srgb，保留原样 sRGB 通道
+    sp.setup({ color_space = "srgb" })
+    sp.render_now(buf, "full")
+    local marks_srgb = vim.api.nvim_buf_get_extmarks(buf, sp.ns(), 0, -1, { details = true })
+    local inline_srgb = {}
+    for _, m in ipairs(marks_srgb) do
+      if m[4].virt_text_pos == "inline" then
+        inline_srgb[m[2]] = m[4].virt_text[1][2]
+      end
+    end
+    eq("ShaderPeekMock_ccaa00", inline_srgb[0])
+    eq("ShaderPeekMock_ff8033", inline_srgb[1])
+  end)
 end)

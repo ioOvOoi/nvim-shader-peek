@@ -134,11 +134,27 @@ local function color_rgb(value)
 end
 
 ---色块：space * width + 背景色。
----@param rgb number[] 0..1
+---对超 1 的 HDR 值先做 Reinhard 压缩，并在非 srgb 模式下应用 linear_to_srgb，
+---使终端画出的色块与真实颜色一致，而不是直接截断亮度或跳过色彩空间转换。
+---@param rgb number[] 0..1 或 HDR
 ---@param width integer
+---@param color_space string|nil "auto" | "linear" | "srgb"
 ---@return table chunks
-local function swatch_chunks(rgb, width)
-  local hex = rgb_hex(rgb)
+local function swatch_chunks(rgb, width, color_space)
+  local r = math.max(0, rgb[1] or 0)
+  local g = math.max(0, rgb[2] or 0)
+  local b = math.max(0, rgb[3] or 0)
+  if math.max(r, g, b) > 1 then
+    r = r / (1 + r)
+    g = g / (1 + g)
+    b = b / (1 + b)
+  end
+  if color_space ~= "srgb" then
+    r = linear_to_srgb(r)
+    g = linear_to_srgb(g)
+    b = linear_to_srgb(b)
+  end
+  local hex = rgb_hex({ r, g, b })
   return { { (" "):rep(width), bg_group(hex) } }
 end
 
@@ -265,7 +281,7 @@ local function collect_item_decor(item, cfg)
   local rgb = color_rgb(item.value)
   if feats.swatch and rgb and is_color_target(item, cfg) then
     local width = math.max(1, cfg.swatch_width or 2)
-    inlines[#inlines + 1] = { col = item.col_start, chunks = swatch_chunks(rgb, width) }
+    inlines[#inlines + 1] = { col = item.col_start, chunks = swatch_chunks(rgb, width, cfg.color_space) }
 
     -- 行尾：色彩空间双解（F3）+ HDR 标注（F4）
     local hex_lin = rgb_hex(rgb)
