@@ -1,0 +1,72 @@
+*shader-peek.txt*   在 Neovim 里直接看见并调节 shader 常量的字符级辅助插件
+
+==============================================================================
+目录                                                  *shader-peek-contents*
+
+  1. 简介 ........................................... |shader-peek-intro|
+  2. 安装与配置 ..................................... |shader-peek-config|
+  3. 键位与命令 ..................................... |shader-peek-mappings|
+  4. 健康检查与排障 ................................. |shader-peek-health|
+
+==============================================================================
+1. 简介                                                  *shader-peek-intro*
+
+`nvim-shader-peek` 在 HLSL / GLSL / ShaderLab / GDShader 中只用字符与 extmark
+展示颜色色块、标量条与常量求值结果，并提供纯键盘的原地步进与分量浮窗。
+
+==============================================================================
+2. 安装与配置                                           *shader-peek-config*
+
+>lua
+  require("shader-peek").setup({
+    features = {
+      swatch = true,
+      bar = true,
+      eval = true,
+      adjust = true,
+      float = true,
+      refactor = false,
+    },
+    filetypes = { "hlsl", "glsl", "shaderlab", "gdshader" },
+    color_space = "auto", -- "auto" | "linear" | "srgb"
+    precision = 4,
+    debounce_ms = 120,
+    swatch_width = 2,
+    bar_width = 8,
+    keymaps = {
+      enable = true,
+      adjust_next = "<C-a>",
+      adjust_prev = "<C-x>",
+      float_open = "<leader>ss",
+    },
+    limits = { max_lines = 20000, max_marks = 2000 },
+  })
+<
+
+==============================================================================
+3. 键位与命令                                         *shader-peek-mappings*
+
+仅在 `config.filetypes` 命中的 buffer 内注册以下映射：
+
+  `<C-a>` / `<C-x>`     浮点常量智能步进；整数与 hex 交回原生 `<C-a>`/`<C-x>`。
+                        支持 `[count]` 与 `.` 重放；Visual 模式下对选区行批量调节。
+  `<leader>ss`          打开分量浮窗：
+                        `h`/`l` 微调，`H`/`L` ×10，`j`/`k` 切换分量，
+                        `<CR>` 提交，`q`/`<Esc>` 撤销并关闭。
+
+命令：
+                                                         *:ShaderPeekToggle*
+  `:ShaderPeekToggle [feature]`
+      切换全部或单个 feature（`swatch|bar|eval|adjust|float|refactor`）。
+
+                                                         *:ShaderPeekHealth*
+  `:ShaderPeekHealth`
+      显示 core 模块状态、Treesitter parser 与当前 buffer 站点数。
+
+==============================================================================
+4. 健康检查与排障                                       *shader-peek-health*
+
+运行 `:checkhealth shader-peek` 或 `:ShaderPeekHealth`。
+若提示缺少 Treesitter parser，请使用 `:TSInstall hlsl` / `:TSInstall glsl`。
+
+vim:tw=78:ts=8:ft=help:norl:

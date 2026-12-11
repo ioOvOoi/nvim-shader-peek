@@ -1,0 +1,1 @@
+(property_declaration) @property
