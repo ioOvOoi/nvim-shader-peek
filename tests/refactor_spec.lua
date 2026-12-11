@@ -104,6 +104,21 @@ describe("shader-peek.refactor", function()
       assert.is_true(refactor.flip_polarity(buf))
       eq("float fade = 1.0 - (x + y);", vim.api.nvim_buf_get_lines(buf, 2, 3, false)[1])
     end)
+
+    it("skips comparison ==/!=/<=/>= and flips assignment rhs", function()
+      local buf = new_buf({ "if (a == 1.0) x = 1.0 - t;" }, "hlsl")
+      vim.api.nvim_win_set_cursor(0, { 1, 0 })
+      assert.is_true(refactor.flip_polarity(buf))
+      eq("if (a == 1.0) x = t;", vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1])
+    end)
+
+    it("returns false without error or modification when modifiable is false", function()
+      local buf = new_buf({ "float inv = 1.0 - roughness;" }, "hlsl")
+      vim.bo[buf].modifiable = false
+      vim.api.nvim_win_set_cursor(0, { 1, 12 })
+      assert.is_false(refactor.flip_polarity(buf))
+      eq("float inv = 1.0 - roughness;", vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1])
+    end)
   end)
 
   describe("F26 extract_const", function()

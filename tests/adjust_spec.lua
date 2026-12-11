@@ -117,3 +117,65 @@ describe("shader-peek.adjust 右侧查找", function()
     eq("int m = 21;", get_line(buf, 1))
   end)
 end)
+
+describe("shader-peek.adjust bind/unbind 映射还原", function()
+  before_each(function()
+    require("shader-peek").setup({
+      features = { adjust = true, refactor = true, swatch = false, bar = false, eval = false, float = false },
+    })
+  end)
+
+  it("buffer 原有 Lua callback 映射在 bind 后再 unbind 时完整保留并可调用", function()
+    local adjust = require("shader-peek.adjust")
+    local buf = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "float a = 0.5;" })
+    vim.api.nvim_set_current_buf(buf)
+    vim.bo[buf].filetype = "hlsl"
+    adjust.unbind(buf)
+
+    local called = 0
+    vim.keymap.set("n", "]s", function()
+      called = called + 1
+    end, { buffer = buf, desc = "user ]s callback", silent = true })
+
+    adjust.bind(buf)
+    adjust.unbind(buf)
+
+    local m = vim.api.nvim_buf_call(buf, function()
+      return vim.fn.maparg("]s", "n", false, true)
+    end)
+    eq(1, m.buffer)
+    assert.is_function(m.callback)
+    eq("user ]s callback", m.desc)
+
+    vim.api.nvim_feedkeys(tr("]s"), "mx", false)
+    vim.wait(20)
+    eq(1, called)
+  end)
+
+  it("全局映射（buffer = 0）在 bind 后再 unbind 不残留 buffer-local 映射", function()
+    local adjust = require("shader-peek.adjust")
+    vim.keymap.set("n", "]s", "<Nop>", { desc = "global ]s" })
+    local ok, err = pcall(function()
+      local buf = vim.api.nvim_create_buf(false, true)
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "float a = 0.5;" })
+      vim.api.nvim_set_current_buf(buf)
+      vim.bo[buf].filetype = "hlsl"
+
+      adjust.bind(buf)
+      adjust.unbind(buf)
+
+      local m = vim.api.nvim_buf_call(buf, function()
+        return vim.fn.maparg("]s", "n", false, true)
+      end)
+      eq(0, m.buffer)
+      for _, km in ipairs(vim.api.nvim_buf_get_keymap(buf, "n")) do
+        assert.are_not.equal("]s", km.lhs)
+      end
+    end)
+    pcall(vim.keymap.del, "n", "]s")
+    if not ok then
+      error(err)
+    end
+  end)
+end)
