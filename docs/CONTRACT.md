@@ -1,181 +1,167 @@
-# 模块契约（M1）
+# 模块契约（M1 + M2 + M3）
 
-两个 worker 并行实现，各自只碰自己的文件。任何一方不得修改本文件之外的对方文件。
-如需改契约，先改本文件并在回报里写明。
+多 worker 并行实现，各自只碰归属列表内的文件，不得修改他人文件。
 
 ## 文件归属
 
-**Worker 1（core）**
-
+**Worker A（core-analysis）**
 ```
 lua/shader-peek/config.lua
-lua/shader-peek/parse.lua
 lua/shader-peek/eval.lua
-lua/shader-peek/color.lua
-lua/shader-peek/step.lua
+lua/shader-peek/parse.lua
+lua/shader-peek/semantics.lua
+lua/shader-peek/curve.lua
 queries/hlsl/shader_peek.scm
-queries/glsl/shader_peek.scm
-queries/shaderlab/shader_peek.scm
-tests/core_spec.lua
+tests/core_m2_m3_spec.lua
 ```
 
-**Worker 2（ui）**
-
+**Worker B（refactor-ledger-include）**
 ```
-lua/shader-peek/init.lua
+lua/shader-peek/refactor.lua
+lua/shader-peek/ledger.lua
+lua/shader-peek/include.lua
+tests/refactor_spec.lua
+```
+
+**Worker C（ui-decor-adjust-docs）**
+```
 lua/shader-peek/decor.lua
 lua/shader-peek/adjust.lua
 lua/shader-peek/float.lua
-lua/shader-peek/refactor.lua
+lua/shader-peek/init.lua
 lua/shader-peek/health.lua
-ftdetect/shader-peek.lua
 plugin/shader-peek.lua
 doc/shader-peek.txt
 README.md
-tests/ui_spec.lua
+tests/ui_m2_m3_spec.lua
 ```
 
-## 命名
+（`color.lua`, `step.lua`, `ftdetect/shader-peek.lua`, `queries/glsl/shader_peek.scm`, `queries/shaderlab/shader_peek.scm` 保持 M1 原样不动。）
 
-模块前缀 `require("shader-peek.<name>")`。全局命名空间 `shader_peek`（extmark ns、augroup、hl 前缀 `ShaderPeek`）。
+---
 
-## 数据类型
+## 1. 数据类型（`ShaderPeek.Item`）
 
 ```lua
--- 一个可装饰的常量站点
 ---@class ShaderPeek.Item
----@field kind "color"|"scalar"|"range"|"expr"|"macro"|"array"|"property"
----@field row integer         -- 0-indexed
+---@field kind "color"|"scalar"|"range"|"expr"|"macro"|"array"|"property"|"vector"|"palette"|"quantize"|"freq"|"curve"
+---@field row integer         -- 0-indexed 起始行
+---@field end_row integer     -- 0-indexed 结束行
 ---@field col_start integer   -- 0-indexed byte，含
 ---@field col_end integer     -- 0-indexed byte，不含
----@field value any           -- color: {r,g,b,a} 0..1 | scalar: number | expr: number
----@field meta table          -- 见下
+---@field value any           -- color/vector: number[] | scalar/expr: number | palette: number[][] (60×RGB) | curve: table
+---@field meta table
 ```
 
-`meta` 常用键：
+`meta` 扩展键（保留 M1 全部已有键，新增以下键）：
 
 | 键 | 类型 | 含义 |
 |---|---|---|
-| `width` | integer | 分量数（3/4）。`kind=="color"` 时存在 |
-| `is_int` | boolean | 整型字面量 |
-| `components` | `{ [1..n] = {text=string, row=, col_start=, col_end=} }` | 每个分量的精确范围，供调节用 |
-| `unit` | string? | `"uv"` `"world"` `"deg"` `"step"` `"hz"` |
-| `range` | `{min=number, max=number}`? | 已知量程 |
-| `origin` | string? | 宏/常量来源，如 `"#define TINT"` |
-| `text` | string | 该站点原始源码文本 |
+| `structural` | `boolean?` | F16：`true` 表示结构/方向常量（如 `1.0 - x`、`* -1`），`<C-a>`/`<C-x>` 只警告不改 |
+| `polarity_kind` | `"one_minus"|"neg_mul"?` | F16：极性翻转类型 |
+| `known_const` | `string?` | F14：已知常量身份，如 `"伽马"`, `"Rec.601 luma"`, `"Rec.709 luma"` |
+| `unit` | `string?` | F13：`"uv"|"world"|"deg"|"step"|"hz"|"log"` |
+| `unit_desc` | `string?` | F13：语义化单位文本，如 `"uv: 屏高 5%"`, `"world: 5cm"` |
+| `scale` | `"linear"|"log"?` | F9：对数刻度标志（跨数量级或 `> 10` 时可设为 `"log"`） |
+| `vector_len` | `number?` | F8：向量模长 |
+| `normalized` | `boolean?` | F8：是否归一化（`math.abs(len - 1) < 1e-3`） |
+| `const_ref` | `{ name=string, def_row=integer, def_col=integer }?` | F15：引用的同文件 `#define` 或 `static const` |
+| `palette_colors` | `number[][]?` | F22/F21：颜色数组或 cosine palette 采样得到的 RGB 列表 |
+| `palette_params` | `{ a=number[], b=number[], c=number[], d=number[] }?` | F21：cosine palette 系数 |
+| `quant_levels` | `integer?` | F20：量化阶梯数 |
+| `freq_info` | `{ mode="spatial"|"time", cycles=number?, feature_size=number?, hz=number?, period=number? }?` | F23：频率换算结果 |
+| `curve_fn` | `fun(x: number): number?` | F18/F19：供 `curve.lua` 采样的一维传递函数 |
+| `curve_domain` | `{ min: number, max: number }?` | F18：采样定义域（默认 `{min=0, max=1}`） |
 
-## parse.lua
+---
 
-```lua
----@param bufnr integer
----@param first_row integer|nil  -- 1-indexed 视觉行；nil = 全文件
----@param last_row integer|nil
----@return ShaderPeek.Item[]
-M.scan(bufnr, first_row, last_row)
+## 2. config.lua 扩展
 
----@param bufnr integer
----@return boolean ok, string? reason
-M.health(bufnr)   -- 检查 parser 与必需节点
-```
-
-规则：
-
-- `scanner` 按 `vim.bo[bufnr].filetype` 分派：`shaderlab` 走两趟（shaderlab 树 + 注入的 hlsl 树），`hlsl`/`glsl`/`gdshader` 走一趟。
-- 构造器识别：`call_expression` 的 `function` 文本匹配 `^float[234]$|^half[234]$|^vec[234]$|^ivec[234]$|^uvec[234]$|^bvec[234]$`。**不看节点类型**（实测是 `identifier`）。
-- 颜色判定：3 或 4 个 `number_literal` 参数，全部在 `[0,1]`（4 分量时 alpha 也在 `[0,1]`）。
-- `kind=="range"`：`smoothstep(a,b,x)` / `clamp(x,0,1)`，`meta.range` 取前两个字面量。
-- `kind=="macro"`：`preproc_def` 的 `preproc_arg` 里若含构造器或纯数字表达式，产出站点，`meta.origin = "#define NAME"`。
-- `kind=="property"`：shaderlab 的 `property_declaration`，`meta.property_type` 为 `Color`/`Range`/`Float`/`Int`，`meta.range` 取自 `Range(min,max)`。
-
-## eval.lua
+在 M1 默认值基础上新增（不破坏任何已有键）：
 
 ```lua
----@return { ok: boolean, value: number|number[], is_int: boolean, reason: string? }
-M.eval_node(node, bufnr)
-M.eval_text(str)   -- 单个表达式字符串，用于光标下的子表达式
+features = {
+  swatch = true, bar = true, eval = true, adjust = true, float = true,
+  curve = true,     -- M3：传递曲线/sparkline/palette/量化带
+  refactor = true,  -- M2：同值计数、跳转、提取常量、保存前 diff、台账
+},
+units = {},         -- F13：按变量名/正则/精确名配置单位与量程，如 { _OutlineWidth = { unit="uv", range={0, 0.2} } }
+unit_file = ".shader-peek.toml", -- 项目级单位配置文件名
+keymaps = {
+  enable = true,
+  adjust_next = "<C-a>",
+  adjust_prev = "<C-x>",
+  float_open = "<leader>ss",
+  expand_line = "<leader>s<CR>",  -- 展开/收起当前行详细注解与 virt_lines 曲线
+  flip_polarity = "<leader>sf",   -- F16 极性翻转
+  next_same = "]s",               -- F25 跳到下一个同值站点
+  prev_same = "[s",               -- F25 跳到上一个同值站点
+  goto_def = "gd",                -- F15 跳到宏/常量定义
+  lock_comp_prefix = "<leader>s", -- <leader>s1..4 锁分量
+},
 ```
 
-规则：
+`config.load_project_units(bufnr)`：向上查找 `.shader-peek.toml`（简易 TOML 解析 `[units.<name>]` 的 `unit` / `min` / `max` / `scale`）并与 `config.units` 合并。
 
-- 每次算术后按 f32 舍入：`tonumber(ffi.cast("float", x))`。`ffi` 不可用时退回 `tonumber(string.format("%.9g", x))`。
-- 整型字面量与整型字面量的 `/` 结果标 `is_int = true`，值按整型除法。
-- 任一叶子不可求值 → `ok=false`，**绝不猜**。
+---
 
-## color.lua
+## 3. Worker A 新/扩展接口
 
-```lua
----@param rgb number[] 0..1 线性
----@return { hex_srgb: string, hex_linear: string, luminance: number }
-M.analyze(rgb)
+### `eval.lua`
+- 保留 `M.eval_node(node, bufnr)`、`M.eval_text(str)`、`M.inspect_text(str)`、`M.parse_number_literal(text)`。
+- 新增 `M.eval_node_with_env(node, bufnr, env)`：`env` 为 `{ [ident] = { value=..., is_int=... } }`，支持同文件 `static const` / `#define` 符号代入与传递函数采样。
+- 新增 `M.sample_1d(expr_node_or_str, bufnr, var_name, min_x, max_x, steps)`：返回 `number[]`（将 `var_name` 替换为采样点求值，用于 F18/F19）。
 
----@param hex string "#rrggbb"
----@return string hl_group   -- 复用缓存，同色同组
-M.hl_for(hex)
+### `semantics.lua`（新模块）
+- `M.identify_constant(val, text)` -> `string|nil`：F14 已知常量字典（`2.2`, `0.299/0.587/0.114`, `0.2126/0.7152/0.0722`, `0.0031308`, `1/255`, `1.618`, `0.017453` 等）。
+- `M.format_unit(val, unit, range)` -> `string`：F13 单位格式化（如 `"uv: 屏高 5%"` / `"world: 5.0cm"`）。
+- `M.vector_info(vec)` -> `{ len=number, normalized=boolean, text=string }`：F8。
+- `M.log_bar(val, width)` -> `{ bar=string, text=string, level=integer }`：F9 对数条（十进制刻度 + `1eN`）。
+- `M.range_endpoints(min, max, mid)` -> `string`：F17（`"└0.2──线性 0.6──0.8┘ 中点 0.5"`）。
+- `M.freq_info(expr_text, factor, is_time)` -> `{ text=string, ... }`：F23 空间频率与时间频率换算。
 
-M.clear_cache()
-```
+### `curve.lua`（新模块）
+- `M.braille_plot(fn, min_x, max_x, cols, rows)` -> `string[]`（默认 `cols=48, rows=4`，48×2=96 宽、4×4=16 高点阵，`U+2800..U+28FF`，含起止拐点与 `y=0.5` 标记；F18）。
+- `M.sparkline(values, width)` -> `string`（单行 `▁▂▃▄▅▆▇█`；F19）。
+- `M.quantize_band(levels, width)` -> `string`（`▐▌▐▌▐▌▐▌ N 级 · 硬边`；F20）。
+- `M.cosine_palette(a, b, c, d, count)` -> `number[][]`（`count` 个 RGB 0..1，默认 60；公式 `a + b * cos(2*pi*(c*t + d))`；F21）。
 
-- `hex_srgb`：把输入当线性，做 linear→sRGB 编码后的 hex。
-- `hex_linear`：把输入当 sRGB，解码后回 hex（即原样 hex）。
-- 优先级：**默认两个都返回**，`config.color_space` 只影响 UI 展示哪一个在前。
-- `hl_for` 必须做量化缓存（每通道取 5 bit 或按 hex 直接缓存），禁止每次 `nvim_set_hl` 新名字。
+---
 
-## step.lua
+## 4. Worker B 接口
 
-```lua
----@param text string
----@return number step
-M.step_for(text)
+### `refactor.lua`
+- `M.find_same(bufnr, text)` -> `ShaderPeek.Item[]`（已有，保留并兼容新 Item）。
+- `M.jump_same(bufnr, dir)` -> `boolean`：F25 `]s`/`[s` 跳到下一个/上一个同值站点（带循环）。
+- `M.goto_definition(bufnr)` -> `boolean`：F15 光标在 `const_ref` 上时跳转到定义行列。
+- `M.flip_polarity(bufnr)` -> `boolean`：F16 翻转 `1.0 - x` ↔ `x` 或 `* -1` ↔ `* 1`。
+- `M.extract_const(bufnr, opts?)`：F26 收集光标处字面量在当前 buffer 的所有同值站点，弹出浮窗预览每个站点并允许 `<Space>` 勾选/取消，`<CR>` 插入 `static const`（HLSL/ShaderLab）或 `const`（GLSL）并替换勾选站点（单步 undo）。
+- `M.pre_save_diff(bufnr)` -> `table[]`：F27 对比 buffer 打开时快照与当前内容中已修改的常量站点，填充 quickfix 列表（含行号、`旧值 → 新值`、标量条），返回条目列表。
 
----@param original string 原文本（保留宽度与后缀）
----@param value number
----@return string
-M.format_like(original, value)
-```
+### `ledger.lua`（新模块，F28）
+- `M.record(bufnr, entry)`：记录 `{ row, name, old_text, new_text, col_start, col_end, time }`；保存初次打开时的 `snapshot`（用于回退校验）。
+- `M.list(bufnr)` -> `entry[]`。
+- `M.rollback(bufnr, index)` -> `boolean`：按台账索引精准回退该行对应改动并记录/清除。
+- `M.open_panel(bufnr)`：打开浮动台账窗口，`d` 或 `u` 回退当前条目，`q` 关闭。
+- `M.clear(bufnr)`。
 
-规则：
+### `include.lua`（新模块，F29）
+- `M.scan_includes(bufnr, root_dir?)` -> `{ files=string[], symbols={ [name]=string[] } }`：扫描 `root_dir` 下所有 `.hlsl/.hlsli/.cginc/.usf/.ush/.shader/.glsl` 的 `#include`，统计本文件 `#define`/`static const` 被多少个文件引用。
+- `M.impact_for_line(bufnr, row)` -> `{ symbol=string, files=string[] }|nil`。
+- `M.open_panel(bufnr)`：展示 `:ShaderPeekInclude` 影响清单浮窗。
 
-- 步长按**字面量文本的小数位**推导，不按数量级：`0.05` → `0.01`，`0.5` → `0.1`，`12.3` → `0.1`，`120` 走原生（整数不进本模块）。科学计数法按 `10^(指数 - 小数位)` 推导。
-- 早期草稿里的 `10^(floor(log10|v|) - 2)` 是错的（对 `0.05` 会给 `1e-4`，和自己给的样例自相矛盾），已废弃。
-- `format_like` 保留小数位数与 `f`/`h` 后缀：`"0.50f"` + 0.51 → `"0.51f"`。
+---
 
-## UI 侧约定（Worker 2 用）
+## 5. Worker C 职责与 UI 约定
 
-- 装饰：`virutal text` 只在 `inline`（色块/条）与 `eol`（结果）两个位置，禁止 `overlay`。
-- 色块字符：空格 + `guibg`。宽度 = `config.swatch_width`（默认 2）。
-- 标量条：`▁▂▃▄▅▆▇█`，宽度 = `config.bar_width`（默认 8）。
-- 刷新：`InsertEnter` 清空，`InsertLeave` 重建，`TextChanged`/`TextChangedI` 只重建改动行 ±1，`config.debounce_ms`（默认 120）。
-- `<C-a>`/`<C-x>`：**不用 `expr=true`**。实测 expr 映射在 `textlock` 下执行，无法 `nvim_buf_set_text`，返回 `<Cmd>…<CR>` 会被静默忽略。改用普通回调：整数与 hex 用 `normal!` 回退原生；浮点走 `step` 并用 `nvim_buf_set_text` 写回；重放用 `operatorfunc` + `g@l`；`undojoin` 只在**单次 operator 调用内部**合并，跨按键绝不合并。
-- 只调「参数型」站点：`kind` 为 `property` / `macro` / 初始化式里的字面量。裸字面量（`(nDotL + 1.0)` 里的 `1.0`）默认不调、不挂条，避免把结构常量改坏。
-- 只在自己的 feature 开启且 `filetype` 在 `config.filetypes` 内时注册。
-
-## config.lua 默认值
-
-```lua
-{
-  features = { swatch = true, bar = true, eval = true, adjust = true, float = true, refactor = false },
-  filetypes = { "hlsl", "glsl", "shaderlab", "gdshader" },
-  color_space = "auto",      -- "auto" | "linear" | "srgb"
-  precision = 4,
-  debounce_ms = 120,
-  swatch_width = 2,
-  bar_width = 8,
-  keymaps = { enable = true, adjust_next = "<C-a>", adjust_prev = "<C-x>", float_open = "<leader>ss" },
-  limits = { max_lines = 20000, max_marks = 2000 },
-}
-```
-
-未知键 `vim.notify` 一次 warn，不报错。
-
-## 验收口径
-
-行号一律写成 **1 索引**，`Item.row` 是 **0 索引**，两者差 1，别再混用。
-
-- `nvim --headless -u tests/minimal_init.lua -c "PlenaryBustedDirectory tests/ {minimal_init='tests/minimal_init.lua'}"` 全绿。
-- 仓库内 `tests/fixtures/` 是验收基准，必须随仓库存在。真实工程样本只做可选冒烟，缺目录时跳过不失败：
-  - `A:\Workspace\L01_Builtin\Assets\Art\L01_RampTexOutLine.shader` 第 5 行（row 4）`_BaseColor ("Base Color", Color) = (1, 1, 1, 1)` 产生一个 `kind=="property"` 站点
-  - 同文件第 8 行（row 7）`Range(0, 1)) = 0.03` 产生 `meta.range = {min=0, max=1}`
-  - 同文件第 94 行（row 93）`float4(1, 0, 0, 1)` 产生一个 `kind=="color"` 站点
-  - `A:\Workspace\L01_Builtin\Assets\Art\UnlitColor.shader` 第 7 行（row 6）`_Color ("Base Color", Color) = (1, 1, 1, 1)` 同上
-- `glsl` parser 装与不装都不能改变测试结果：装了就断言可用，没装就断言优雅降级。
-- 5000 行 / 1000 个 extmark 的 `decor.render` 实测约 228 ms（全量首绘），`redraw` 0.47 ms；交互期只重绘改动行 ±1。
+- `decor.lua`：
+  - F2：当 `alpha < 1` 时，如果 `vim.o.ambiwidth ~= "double"`，使用 `▀`（fg=rgb, bg=#808080）并后接 `α0.5`；若 `ambiwidth == "double"`，使用两格空格色块 + 行尾 `α0.5`。
+  - F8 / F9 / F13 / F14 / F17 / F22 / F23 / F25：按优先级整合到 `eol` 或展开态 `virt_lines`，保持**默认折叠态每行最多 1 个 eol**（不制造视觉噪音）。
+  - 展开态（`<leader>s<CR>` 切换某行展开）：利用 `virt_lines` 渲染 F18 4 行 braille 曲线、F21 60 格 cosine palette 色带（空格+背景色 chunks）、F19 sparkline、F20 量化阶梯带、F22 调色板索引、F13/F14 完整语义详情。
+- `adjust.lua`：
+  - F16：遇到 `meta.structural == true` 时提示 `"⚠ 结构常量，调整几乎总是错的（可用 <leader>sf 翻转极性）"` 并拒绝步进。
+  - `<leader>s1..4`：锁定向量第 N 分量并在 3 秒内或立即对 `<C-a>`/`<C-x>` 生效（或直接步进第 N 分量）。
+  - 每次成功写回源码时调用 `ledger.record(...)`（`pcall` 可选依赖）。
+- `init.lua` & `plugin/shader-peek.lua`：
+  - 注册命令：`:ShaderPeekToggle`, `:ShaderPeekHealth`, `:ShaderPeekDiff`, `:ShaderPeekLedger`, `:ShaderPeekInclude`, `:ShaderPeekExtract`。
+  - 按 `config.features` 和 `config.keymaps` 在 `rebind(bufnr)` 中正确 bind/unbind 新增键位（`<leader>s<CR>`, `<leader>sf`, `]s`/`[s`, `gd`, `<leader>s1..4`），不污染非 shader buffer。
