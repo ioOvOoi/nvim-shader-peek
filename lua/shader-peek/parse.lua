@@ -1,4 +1,7 @@
+local config = require("shader-peek.config")
+local curve = require("shader-peek.curve")
 local eval = require("shader-peek.eval")
+local semantics = require("shader-peek.semantics")
 
 local M = {}
 
@@ -212,7 +215,593 @@ local function all_in_01(vals)
   return true
 end
 
-local function collect_shader_lang(bufnr, root, query, start_row, stop_row, items)
+local function node_op_text(node, bufnr)
+  local op_nodes = node:field("operator")
+  if op_nodes and op_nodes[1] then
+    return vim.treesitter.get_node_text(op_nodes[1], bufnr)
+  end
+  for child in node:iter_children() do
+    if not child:named() then
+      local txt = vim.trim(vim.treesitter.get_node_text(child, bufnr))
+      if txt ~= "" then
+        return txt
+      end
+    end
+  end
+  return nil
+end
+
+local function unwrap_parens(node)
+  while node and node:type() == "parenthesized_expression" do
+    local inner = nil
+    for child in node:iter_children() do
+      if child:named() then
+        inner = child
+        break
+      end
+    end
+    if not inner then
+      break
+    end
+    node = inner
+  end
+  return node
+end
+
+---查找节点所属的变量声明名或赋值左值名（供 F13 单位匹配使用）。
+local function find_binding_var_name(node, bufnr)
+  local cur = node
+  while cur do
+    local t = cur:type()
+    if t == "init_declarator" then
+      local decl = cur:field("declarator")[1]
+      if decl then
+        if decl:type() == "identifier" then
+          return vim.treesitter.get_node_text(decl, bufnr)
+        end
+        local id_node = decl:field("declarator")[1]
+        if id_node and id_node:type() == "identifier" then
+          return vim.treesitter.get_node_text(id_node, bufnr)
+        end
+      end
+    elseif t == "assignment_expression" then
+      local left = cur:field("left")[1]
+      if left then
+        return vim.treesitter.get_node_text(left, bufnr)
+      end
+    elseif t == "preproc_def" then
+      local name_node = cur:field("name")[1]
+      if name_node then
+        return vim.treesitter.get_node_text(name_node, bufnr)
+      end
+    elseif t == "function_definition" or t == "compound_statement" then
+      break
+    end
+    cur = cur:parent()
+  end
+  return nil
+end
+
+local function match_unit_config(var_name, project_units)
+  if type(var_name) ~= "string" or var_name == "" or type(project_units) ~= "table" then
+    return nil
+  end
+  if project_units[var_name] then
+    return project_units[var_name]
+  end
+  for pat, cfg in pairs(project_units) do
+    if type(pat) == "string" and pat ~= "" then
+      local ok, matched = pcall(string.match, var_name, "^" .. pat .. "$")
+      if ok and matched then
+        return cfg
+      end
+    end
+  end
+  return nil
+end
+
+local function enrich_item_semantics(item, var_name, project_units)
+  local meta = item.meta or {}
+  item.meta = meta
+
+  if type(item.value) == "number" then
+    if meta.known_const == nil then
+      meta.known_const = semantics.identify_constant(item.value, meta.text)
+    end
+  end
+
+  local ucfg = match_unit_config(var_name or meta.name, project_units)
+  if ucfg then
+    if ucfg.unit then
+      meta.unit = ucfg.unit
+    end
+    if ucfg.range and not meta.range then
+      if type(ucfg.range) == "table" and ucfg.range[1] ~= nil and ucfg.range[2] ~= nil then
+        meta.range = { min = ucfg.range[1], max = ucfg.range[2] }
+      elseif type(ucfg.range) == "table" and ucfg.range.min ~= nil and ucfg.range.max ~= nil then
+        meta.range = { min = ucfg.range.min, max = ucfg.range.max }
+      end
+    end
+    if ucfg.scale then
+      meta.scale = ucfg.scale
+    end
+    if meta.unit and type(item.value) == "number" then
+      meta.unit_desc = semantics.format_unit(item.value, meta.unit, meta.range)
+    end
+  end
+
+  if meta.scale == nil and type(item.value) == "number" and not meta.is_int and math.abs(item.value) > 10 then
+    meta.scale = "log"
+  end
+
+  if item.kind == "range" and type(meta.range) == "table" and meta.range.min ~= nil and meta.range.max ~= nil then
+    meta.range_text = semantics.range_endpoints(meta.range.min, meta.range.max)
+  end
+
+  if type(item.value) == "table" and item.kind == "vector" then
+    local vinfo = semantics.vector_info(item.value)
+    meta.vector_len = vinfo.len
+    meta.normalized = vinfo.normalized
+    meta.vector_text = vinfo.text
+  end
+end
+
+---收集同文件 #define 与 const / static const 符号表（F15）。
+local function collect_symbols(bufnr, root)
+  local bindings = {}
+
+  local function visible(name, row, col)
+    local entries = bindings[name] or {}
+    for i = #entries, 1, -1 do
+      local entry = entries[i]
+      if pos_le(entry.from_row, entry.from_col, row, col)
+        and (not entry.end_row or not pos_le(entry.end_row, entry.end_col, row, col)) then
+        return entry.value ~= nil and entry or nil
+      end
+    end
+  end
+
+  local function env_at(node)
+    local row, col = node:start()
+    return setmetatable({}, { __index = function(_, name) return visible(name, row, col) end })
+  end
+
+  local function record(name_node, position, scope, res)
+    local name = vim.treesitter.get_node_text(name_node, bufnr)
+    local dr, dc = name_node:start()
+    local row, col = position:end_()
+    local entry = { def_row = dr, def_col = dc, from_row = row, from_col = col }
+    if scope then
+      entry.end_row, entry.end_col = scope:end_()
+    end
+    if res and res.ok then
+      entry.value, entry.is_int = res.value, res.is_int
+    end
+    bindings[name] = bindings[name] or {}
+    table.insert(bindings[name], entry)
+  end
+
+  local function walk(node, scope)
+    local ntype = node:type()
+    if ntype == "preproc_def" then
+      local name_node = node:field("name")[1]
+      local val_node = node:field("value")[1]
+      if name_node and val_node then
+        local txt = strip_line_continuations(vim.treesitter.get_node_text(val_node, bufnr))
+        record(name_node, node, nil, eval.eval_text(txt, env_at(node)))
+      end
+      return
+    elseif ntype == "function_definition" or ntype == "compound_statement" or ntype == "for_statement" then
+      scope = node
+    elseif ntype == "parameter_declaration" and scope and scope:type() == "function_definition" then
+      local decl = node:field("declarator")[1]
+      if decl and decl:type() == "identifier" then
+        record(decl, decl, scope)
+      end
+    elseif ntype == "declaration" then
+      local is_const = false
+      for child in node:iter_children() do
+        if child:type() == "type_qualifier" and vim.treesitter.get_node_text(child, bufnr) == "const" then
+          is_const = true
+          break
+        end
+      end
+      local type_node = node:field("type")[1]
+      local type_name = type_node and vim.treesitter.get_node_text(type_node, bufnr)
+      for _, child in ipairs(node:field("declarator")) do
+        local decl, value = child, nil
+        if child:type() == "init_declarator" then
+          decl = child:field("declarator")[1]
+          value = child:field("value")[1]
+        end
+        if decl and decl:type() == "identifier" then
+          local res
+          if is_const and value then
+            res = eval.eval_node_with_env(value, bufnr, env_at(value))
+            if res.ok and type(res.value) == "number" then
+              if type_name == "float" or type_name == "half" then
+                res.is_int = false
+              elseif type_name == "int" or type_name == "uint" then
+                res.value = res.value < 0 and math.ceil(res.value) or math.floor(res.value)
+                res.is_int = true
+              end
+            end
+          end
+          record(decl, child, scope, res)
+        end
+      end
+    end
+    for child in node:iter_children() do
+      if child:named() then
+        walk(child, scope)
+      end
+    end
+  end
+
+  walk(root)
+  return env_at
+end
+
+local BUILTIN_FREE_CONSTS = {
+  PI = true,
+  TAU = true,
+  TWO_PI = true,
+  HALF_PI = true,
+  INV_PI = true,
+  E = true,
+  UNITY_PI = true,
+  UNITY_TWO_PI = true,
+  UNITY_HALF_PI = true,
+  UNITY_INV_PI = true,
+}
+
+---提取表达式中的自由变量（最多 1 个），用于 F18/F19 曲线采样。
+local function find_single_free_var(node, bufnr, env)
+  local vars = {}
+  local count = 0
+
+  local function walk(n)
+    local t = n:type()
+    if t == "call_expression" then
+      local args_node = n:field("arguments")[1]
+      if args_node then
+        for child in args_node:iter_children() do
+          if child:named() then
+            walk(child)
+          end
+        end
+      end
+      return
+    elseif t == "field_expression" then
+      local arg = n:field("argument")[1]
+      if arg and arg:type() == "identifier" then
+        local arg_name = vim.treesitter.get_node_text(arg, bufnr)
+        if not BUILTIN_FREE_CONSTS[arg_name] and not (env and env[arg_name]) then
+          local txt = vim.treesitter.get_node_text(n, bufnr)
+          if not vars[txt] then
+            vars[txt] = true
+            count = count + 1
+          end
+          return
+        end
+      end
+      if arg then
+        walk(arg)
+      end
+      return
+    elseif t == "identifier" then
+      local txt = vim.treesitter.get_node_text(n, bufnr)
+      if not BUILTIN_FREE_CONSTS[txt] and not (env and env[txt]) then
+        if not vars[txt] then
+          vars[txt] = true
+          count = count + 1
+        end
+      end
+      return
+    end
+    for child in n:iter_children() do
+      if child:named() then
+        walk(child)
+      end
+    end
+  end
+
+  walk(node)
+  if count ~= 1 then
+    return nil
+  end
+  for k in pairs(vars) do
+    return k
+  end
+  return nil
+end
+
+local function make_curve_fn(node, bufnr, var_name, base_env)
+  return function(x)
+    local local_env = setmetatable({ [var_name] = { value = x, is_int = false } }, { __index = base_env })
+    local res = eval.eval_node_with_env(node, bufnr, local_env)
+    if res.ok and type(res.value) == "number" then
+      return res.value
+    end
+    return nil
+  end
+end
+
+local function to_vec3(val)
+  if type(val) == "table" and #val >= 3 then
+    return { val[1], val[2], val[3] }
+  elseif type(val) == "number" then
+    return { val, val, val }
+  end
+  return nil
+end
+
+---F21 识别 cosine palette: a + b * cos(TAU * (c * t + d))
+local function match_cosine_palette(node, bufnr, env)
+  if node:type() ~= "binary_expression" or node_op_text(node, bufnr) ~= "+" then
+    return nil
+  end
+  local left = unwrap_parens(node:field("left")[1])
+  local right = unwrap_parens(node:field("right")[1])
+  if not left or not right then
+    return nil
+  end
+
+  local a_node, mul_node
+  local lr = eval.eval_node_with_env(left, bufnr, env)
+  local rr = eval.eval_node_with_env(right, bufnr, env)
+  if lr.ok and not rr.ok then
+    a_node, mul_node = left, right
+  elseif rr.ok and not lr.ok then
+    a_node, mul_node = right, left
+  else
+    return nil
+  end
+
+  local a_vec = to_vec3((lr.ok and lr or rr).value)
+  if not a_vec then
+    return nil
+  end
+
+  if mul_node:type() ~= "binary_expression" or node_op_text(mul_node, bufnr) ~= "*" then
+    return nil
+  end
+  local ml = unwrap_parens(mul_node:field("left")[1])
+  local mr = unwrap_parens(mul_node:field("right")[1])
+  if not ml or not mr then
+    return nil
+  end
+
+  local b_res, cos_node
+  local mlr = eval.eval_node_with_env(ml, bufnr, env)
+  local mrr = eval.eval_node_with_env(mr, bufnr, env)
+  if mlr.ok and mr:type() == "call_expression" then
+    b_res, cos_node = mlr, mr
+  elseif mrr.ok and ml:type() == "call_expression" then
+    b_res, cos_node = mrr, ml
+  else
+    return nil
+  end
+
+  local b_vec = to_vec3(b_res.value)
+  if not b_vec then
+    return nil
+  end
+
+  local fn_node = cos_node:field("function")[1]
+  local args_node = cos_node:field("arguments")[1]
+  if not fn_node or not args_node or vim.treesitter.get_node_text(fn_node, bufnr) ~= "cos" then
+    return nil
+  end
+  local args = named_args(args_node)
+  if #args ~= 1 then
+    return nil
+  end
+
+  local cos_arg = unwrap_parens(args[1])
+  if not cos_arg or cos_arg:type() ~= "binary_expression" or node_op_text(cos_arg, bufnr) ~= "*" then
+    return nil
+  end
+  local cl = unwrap_parens(cos_arg:field("left")[1])
+  local cr = unwrap_parens(cos_arg:field("right")[1])
+  if not cl or not cr then
+    return nil
+  end
+
+  local tau_res, phase_node
+  local clr = eval.eval_node_with_env(cl, bufnr, env)
+  local crr = eval.eval_node_with_env(cr, bufnr, env)
+  if clr.ok and type(clr.value) == "number" and math.abs(clr.value - 2 * math.pi) < 0.05 then
+    tau_res, phase_node = clr, cr
+  elseif crr.ok and type(crr.value) == "number" and math.abs(crr.value - 2 * math.pi) < 0.05 then
+    tau_res, phase_node = crr, cl
+  else
+    return nil
+  end
+  if not tau_res or not phase_node or phase_node:type() ~= "binary_expression" or node_op_text(phase_node, bufnr) ~= "+" then
+    return nil
+  end
+
+  local pl = unwrap_parens(phase_node:field("left")[1])
+  local pr = unwrap_parens(phase_node:field("right")[1])
+  if not pl or not pr then
+    return nil
+  end
+  local d_res, ct_node
+  local plr = eval.eval_node_with_env(pl, bufnr, env)
+  local prr = eval.eval_node_with_env(pr, bufnr, env)
+  if plr.ok and not prr.ok then
+    d_res, ct_node = plr, pr
+  elseif prr.ok and not plr.ok then
+    d_res, ct_node = prr, pl
+  else
+    return nil
+  end
+
+  local d_vec = to_vec3(d_res.value)
+  if not d_vec or ct_node:type() ~= "binary_expression" or node_op_text(ct_node, bufnr) ~= "*" then
+    return nil
+  end
+  local ctl = unwrap_parens(ct_node:field("left")[1])
+  local ctr = unwrap_parens(ct_node:field("right")[1])
+  if not ctl or not ctr then
+    return nil
+  end
+  local ctlr = eval.eval_node_with_env(ctl, bufnr, env)
+  local ctrr = eval.eval_node_with_env(ctr, bufnr, env)
+  local c_vec = ctlr.ok and to_vec3(ctlr.value) or (ctrr.ok and to_vec3(ctrr.value) or nil)
+  if not c_vec then
+    return nil
+  end
+
+  local colors = curve.cosine_palette(a_vec, b_vec, c_vec, d_vec, 60)
+  return {
+    palette_colors = colors,
+    palette_params = { a = a_vec, b = b_vec, c = c_vec, d = d_vec },
+  }
+end
+
+---F20 识别量化表达式: floor(x * N) / N 或 round(x * N) / N
+local function match_quantize(node, bufnr, env)
+  if node:type() ~= "binary_expression" or node_op_text(node, bufnr) ~= "/" then
+    return nil
+  end
+  local left = unwrap_parens(node:field("left")[1])
+  local right = unwrap_parens(node:field("right")[1])
+  if not left or not right or left:type() ~= "call_expression" then
+    return nil
+  end
+  local rres = eval.eval_node_with_env(right, bufnr, env)
+  if not rres.ok or type(rres.value) ~= "number" or rres.value < 2 then
+    return nil
+  end
+  local fn_node = left:field("function")[1]
+  local args_node = left:field("arguments")[1]
+  if not fn_node or not args_node then
+    return nil
+  end
+  local fn_name = vim.treesitter.get_node_text(fn_node, bufnr)
+  if fn_name ~= "floor" and fn_name ~= "round" then
+    return nil
+  end
+  local args = named_args(args_node)
+  if #args ~= 1 then
+    return nil
+  end
+  local inner = unwrap_parens(args[1])
+  if not inner or inner:type() ~= "binary_expression" or node_op_text(inner, bufnr) ~= "*" then
+    return nil
+  end
+  local il = eval.eval_node_with_env(inner:field("left")[1], bufnr, env)
+  local ir = eval.eval_node_with_env(inner:field("right")[1], bufnr, env)
+  local n = rres.value
+  local matched = (il.ok and type(il.value) == "number" and math.abs(il.value - n) < 1e-4)
+    or (ir.ok and type(ir.value) == "number" and math.abs(ir.value - n) < 1e-4)
+  if not matched then
+    return nil
+  end
+  return math.floor(n + 0.5)
+end
+
+---F23 识别频率表达式: uv * k 或 _Time.y * k / iTime * k
+local function match_freq(node, bufnr, env)
+  if node:type() ~= "binary_expression" then
+    return nil
+  end
+  local op = node_op_text(node, bufnr)
+  if op ~= "*" then
+    return nil
+  end
+  local left = unwrap_parens(node:field("left")[1])
+  local right = unwrap_parens(node:field("right")[1])
+  if not left or not right then
+    return nil
+  end
+  local lr = eval.eval_node_with_env(left, bufnr, env)
+  local rr = eval.eval_node_with_env(right, bufnr, env)
+  local var_node, factor_res
+  if lr.ok and type(lr.value) == "number" and not rr.ok then
+    var_node, factor_res = right, lr
+  elseif rr.ok and type(rr.value) == "number" and not lr.ok then
+    var_node, factor_res = left, rr
+  else
+    return nil
+  end
+
+  local vtxt = vim.treesitter.get_node_text(var_node, bufnr)
+  local is_time = vtxt:match("_Time") ~= nil or vtxt == "iTime" or vtxt == "time" or vtxt == "TIME"
+  local is_uv = vtxt == "uv" or vtxt:match("^uv%.") ~= nil or vtxt:match("%.uv") ~= nil or vtxt == "vUv"
+  if not is_time and not is_uv then
+    return nil
+  end
+  local expr_text = vim.treesitter.get_node_text(node, bufnr)
+  return semantics.freq_info(expr_text, factor_res.value, is_time), factor_res.value
+end
+
+---F16 识别结构/方向常量: 1.0 - x / x * -1
+local function match_structural(node, bufnr, env)
+  if node:type() ~= "binary_expression" then
+    return nil
+  end
+  local op = node_op_text(node, bufnr)
+  local left = unwrap_parens(node:field("left")[1])
+  local right = unwrap_parens(node:field("right")[1])
+  if not left or not right then
+    return nil
+  end
+  local lr = eval.eval_node_with_env(left, bufnr, env)
+  local rr = eval.eval_node_with_env(right, bufnr, env)
+  if op == "-" and lr.ok and not rr.ok and type(lr.value) == "number" and math.abs(lr.value - 1.0) < 1e-6 then
+    return "one_minus", 1.0
+  elseif op == "*" then
+    if lr.ok and not rr.ok and type(lr.value) == "number" and math.abs(lr.value + 1.0) < 1e-6 then
+      return "neg_mul", -1.0
+    elseif rr.ok and not lr.ok and type(rr.value) == "number" and math.abs(rr.value + 1.0) < 1e-6 then
+      return "neg_mul", -1.0
+    end
+  end
+  return nil
+end
+
+local function is_ident_excluded(node)
+  local parent = node:parent()
+  if not parent then
+    return true
+  end
+  local ptype = parent:type()
+  if ptype == "call_expression" then
+    local fn = parent:field("function")[1]
+    if fn and fn:equal(node) then
+      return true
+    end
+  elseif ptype == "field_expression" then
+    local fld = parent:field("field")[1]
+    if fld and fld:equal(node) then
+      return true
+    end
+  elseif ptype == "init_declarator" then
+    local decl = parent:field("declarator")[1]
+    if decl and decl:equal(node) then
+      return true
+    end
+  elseif ptype == "preproc_def" then
+    local nm = parent:field("name")[1]
+    if nm and nm:equal(node) then
+      return true
+    end
+  elseif ptype == "parameter_declaration" then
+    return true
+  end
+  return false
+end
+
+local function is_direction_name(name)
+  name = (name or ""):lower()
+  return name:find("normal", 1, true) or name:find("direction", 1, true)
+    or name == "dir" or name:match("_dir$")
+end
+
+local function collect_shader_lang(bufnr, root, query, start_row, stop_row, items, env_at, project_units)
   local captures = {}
   local seen_ids = {}
   for id, node in query:iter_captures(root, bufnr, start_row, stop_row) do
@@ -254,8 +843,52 @@ local function collect_shader_lang(bufnr, root, query, start_row, stop_row, item
   for _, cap in ipairs(captures) do
     local node, cname = cap.node, cap.cname
     local sr, sc, er, ec = cap.sr, cap.sc, cap.er, cap.ec
-    if not is_claimed(claimed, sr, sc, er, ec) then
-      if cname == "macro" then
+    local env = env_at(node)
+    if cname == "ident" or not is_claimed(claimed, sr, sc, er, ec) then
+      if cname == "decl" then
+        -- F22 调色板数组：float3 palette[N] = { ... }
+        for child in node:iter_children() do
+          if child:type() == "init_declarator" then
+            local decl = child:field("declarator")[1]
+            local val_node = child:field("value")[1]
+            if decl and val_node and decl:type() == "array_declarator" and val_node:type() == "initializer_list" then
+              local colors = {}
+              local all_vec = true
+              for elem in val_node:iter_children() do
+                if elem:named() and elem:type() ~= "comment" then
+                  local er_res = eval.eval_node_with_env(elem, bufnr, env)
+                  if er_res.ok and type(er_res.value) == "table" and (#er_res.value == 3 or #er_res.value == 4) then
+                    table.insert(colors, {
+                      er_res.value[1],
+                      er_res.value[2],
+                      er_res.value[3],
+                    })
+                  else
+                    all_vec = false
+                    break
+                  end
+                end
+              end
+              if all_vec and #colors > 0 then
+                table.insert(items, {
+                  kind = "array",
+                  row = sr,
+                  col_start = sc,
+                  end_row = er,
+                  col_end = ec,
+                  value = colors,
+                  meta = {
+                    palette_colors = colors,
+                    width = #colors,
+                    text = vim.treesitter.get_node_text(node, bufnr),
+                  },
+                })
+                claim(claimed, sr, sc, er, ec)
+              end
+            end
+          end
+        end
+      elseif cname == "macro" then
         local name_node = node:field("name")[1]
         local val_node = node:field("value")[1]
         if name_node and val_node then
@@ -298,7 +931,7 @@ local function collect_shader_lang(bufnr, root, query, start_row, stop_row, item
             end
             local start_idx = #lead + 1
             local stop_idx = #lead + #trimmed + 1
-            table.insert(items, {
+            local item = {
               kind = "macro",
               row = arg_rows[start_idx] or vsr,
               col_start = arg_cols[start_idx] or vsc,
@@ -306,7 +939,9 @@ local function collect_shader_lang(bufnr, root, query, start_row, stop_row, item
               col_end = arg_cols[stop_idx] or vec,
               value = value,
               meta = meta,
-            })
+            }
+            enrich_item_semantics(item, vim.treesitter.get_node_text(name_node, bufnr), project_units)
+            table.insert(items, item)
             claim(claimed, sr, sc, er, ec)
           end
         end
@@ -317,36 +952,55 @@ local function collect_shader_lang(bufnr, root, query, start_row, stop_row, item
           local fn_name = vim.treesitter.get_node_text(fn_node, bufnr)
           local args = named_args(args_node)
           local handled = false
+          local binding_name = find_binding_var_name(node, bufnr)
 
           -- 1. range 站点：smoothstep(a, b, x) / clamp(x, min, max)
           if fn_name == "smoothstep" or fn_name == "clamp" then
             local b1_idx = (fn_name == "smoothstep") and 1 or 2
             local b2_idx = (fn_name == "smoothstep") and 2 or 3
             if args[b1_idx] and args[b2_idx] then
-              local r1 = eval.eval_node(args[b1_idx], bufnr)
-              local r2 = eval.eval_node(args[b2_idx], bufnr)
+              local r1 = eval.eval_node_with_env(args[b1_idx], bufnr, env)
+              local r2 = eval.eval_node_with_env(args[b2_idx], bufnr, env)
               if r1.ok and r2.ok and type(r1.value) == "number" and type(r2.value) == "number" then
-                local full = eval.eval_node(node, bufnr)
+                local full = eval.eval_node_with_env(node, bufnr, env)
                 local comps = {}
                 for _, a in ipairs(args) do
                   if is_number_node(a) then
                     table.insert(comps, node_component(a, bufnr))
                   end
                 end
-                table.insert(items, {
+                local meta = {
+                  range = { min = r1.value, max = r2.value },
+                  is_int = full.ok and full.is_int or false,
+                  components = #comps > 0 and comps or nil,
+                  text = vim.treesitter.get_node_text(node, bufnr),
+                }
+                if not full.ok then
+                  local free_var = find_single_free_var(node, bufnr, env)
+                  if free_var then
+                    local test_fn = make_curve_fn(node, bufnr, free_var, env)
+                    if test_fn(0.5) ~= nil then
+                      meta.curve_fn = test_fn
+                      local lo, hi = math.min(r1.value, r2.value), math.max(r1.value, r2.value)
+                      if lo >= 0 and hi <= 1 then
+                        meta.curve_domain = { min = 0, max = 1 }
+                      else
+                        meta.curve_domain = { min = lo, max = hi }
+                      end
+                    end
+                  end
+                end
+                local item = {
                   kind = "range",
                   row = sr,
                   col_start = sc,
                   end_row = er,
                   col_end = ec,
                   value = full.ok and full.value or nil,
-                  meta = {
-                    range = { min = r1.value, max = r2.value },
-                    is_int = full.ok and full.is_int or false,
-                    components = #comps > 0 and comps or nil,
-                    text = vim.treesitter.get_node_text(node, bufnr),
-                  },
-                })
+                  meta = meta,
+                }
+                enrich_item_semantics(item, find_binding_var_name(node, bufnr), project_units)
+                table.insert(items, item)
                 claim(claimed, sr, sc, er, ec)
                 handled = true
               end
@@ -355,7 +1009,7 @@ local function collect_shader_lang(bufnr, root, query, start_row, stop_row, item
 
           -- 2. 颜色构造器：3 或 4 个 [0,1] 字面量参数
           if not handled and is_ctor_name(fn_name) and not fn_name:match("^[iub]vec") then
-            if #args == 3 or #args == 4 then
+            if (#args == 3 or #args == 4) and not is_direction_name(binding_name) then
               local all_lit_01 = true
               local vals = {}
               local comps = {}
@@ -392,9 +1046,9 @@ local function collect_shader_lang(bufnr, root, query, start_row, stop_row, item
             end
           end
 
-          -- 3. 其它可静态求值的函数调用或非颜色向量构造器
+          -- 3. 其它可静态求值的函数调用或非颜色向量构造器（F8）
           if not handled then
-            local res = eval.eval_node(node, bufnr)
+            local res = eval.eval_node_with_env(node, bufnr, env)
             if res.ok then
               local comps = {}
               for _, a in ipairs(args) do
@@ -412,21 +1066,142 @@ local function collect_shader_lang(bufnr, root, query, start_row, stop_row, item
               if #comps > 0 then
                 meta.components = comps
               end
-              table.insert(items, {
-                kind = "expr",
+              local kind = "expr"
+              if type(res.value) == "table" and (is_ctor_name(fn_name) or fn_name == "normalize") then
+                kind = "vector"
+              end
+              local item = {
+                kind = kind,
                 row = sr,
                 col_start = sc,
                 end_row = er,
                 col_end = ec,
                 value = res.value,
                 meta = meta,
-              })
+              }
+              enrich_item_semantics(item, find_binding_var_name(node, bufnr), project_units)
+              table.insert(items, item)
               claim(claimed, sr, sc, er, ec)
+            elseif fn_name == "pow" or fn_name == "sin" or fn_name == "cos" or fn_name == "exp" or fn_name == "sqrt" or fn_name == "saturate" then
+              -- F18/F19 单自由变量传递函数
+              local free_var = find_single_free_var(node, bufnr, env)
+              if free_var then
+                local test_fn = make_curve_fn(node, bufnr, free_var, env)
+                if test_fn(0.5) ~= nil then
+                  table.insert(items, {
+                    kind = "curve",
+                    row = sr,
+                    col_start = sc,
+                    end_row = er,
+                    col_end = ec,
+                    value = { var = free_var },
+                    meta = {
+                      curve_fn = test_fn,
+                      curve_domain = { min = 0, max = 1 },
+                      text = vim.treesitter.get_node_text(node, bufnr),
+                    },
+                  })
+                  claim(claimed, sr, sc, er, ec)
+                end
+              end
             end
           end
         end
-      elseif cname == "binary" or cname == "unary" or cname == "field" then
-        local res = eval.eval_node(node, bufnr)
+      elseif cname == "binary" then
+        local pal = match_cosine_palette(node, bufnr, env)
+        if pal then
+          table.insert(items, {
+            kind = "palette",
+            row = sr,
+            col_start = sc,
+            end_row = er,
+            col_end = ec,
+            value = pal.palette_colors,
+            meta = {
+              palette_colors = pal.palette_colors,
+              palette_params = pal.palette_params,
+              text = vim.treesitter.get_node_text(node, bufnr),
+            },
+          })
+          claim(claimed, sr, sc, er, ec)
+        else
+          local qlevels = match_quantize(node, bufnr, env)
+          if qlevels then
+            table.insert(items, {
+              kind = "quantize",
+              row = sr,
+              col_start = sc,
+              end_row = er,
+              col_end = ec,
+              value = qlevels,
+              meta = {
+                quant_levels = qlevels,
+                text = vim.treesitter.get_node_text(node, bufnr),
+              },
+            })
+            claim(claimed, sr, sc, er, ec)
+          else
+            local finfo, factor = match_freq(node, bufnr, env)
+            if finfo then
+              table.insert(items, {
+                kind = "freq",
+                row = sr,
+                col_start = sc,
+                end_row = er,
+                col_end = ec,
+                value = factor,
+                meta = {
+                  freq_info = finfo,
+                  text = vim.treesitter.get_node_text(node, bufnr),
+                },
+              })
+              claim(claimed, sr, sc, er, ec)
+            else
+              local res = eval.eval_node_with_env(node, bufnr, env)
+              if res.ok then
+                local meta = {
+                  is_int = res.is_int,
+                  text = vim.treesitter.get_node_text(node, bufnr),
+                }
+                if type(res.value) == "table" then
+                  meta.width = #res.value
+                end
+                local item = {
+                  kind = "expr",
+                  row = sr,
+                  col_start = sc,
+                  end_row = er,
+                  col_end = ec,
+                  value = res.value,
+                  meta = meta,
+                }
+                enrich_item_semantics(item, find_binding_var_name(node, bufnr), project_units)
+                table.insert(items, item)
+                claim(claimed, sr, sc, er, ec)
+              else
+                local pol_kind, pol_val = match_structural(node, bufnr, env)
+                if pol_kind then
+                  table.insert(items, {
+                    kind = "expr",
+                    row = sr,
+                    col_start = sc,
+                    end_row = er,
+                    col_end = ec,
+                    value = pol_val,
+                    meta = {
+                      structural = true,
+                      polarity_kind = pol_kind,
+                      text = vim.treesitter.get_node_text(node, bufnr),
+                    },
+                  })
+                  claim(claimed, sr, sc, er, ec)
+                end
+              end
+            end
+          end
+        end
+      elseif cname == "unary" or cname == "field" then
+        local res = eval.eval_node_with_env(node, bufnr, env)
         if res.ok then
           local meta = {
             is_int = res.is_int,
@@ -435,7 +1210,7 @@ local function collect_shader_lang(bufnr, root, query, start_row, stop_row, item
           if type(res.value) == "table" then
             meta.width = #res.value
           end
-          table.insert(items, {
+          local item = {
             kind = "expr",
             row = sr,
             col_start = sc,
@@ -443,7 +1218,9 @@ local function collect_shader_lang(bufnr, root, query, start_row, stop_row, item
             col_end = ec,
             value = res.value,
             meta = meta,
-          })
+          }
+          enrich_item_semantics(item, find_binding_var_name(node, bufnr), project_units)
+          table.insert(items, item)
           claim(claimed, sr, sc, er, ec)
         end
       elseif cname == "number" then
@@ -452,7 +1229,7 @@ local function collect_shader_lang(bufnr, root, query, start_row, stop_row, item
           local res = eval.eval_node(node, bufnr)
           if res.ok then
             local txt = vim.treesitter.get_node_text(node, bufnr)
-            table.insert(items, {
+            local item = {
               kind = "scalar",
               row = sr,
               col_start = sc,
@@ -472,7 +1249,48 @@ local function collect_shader_lang(bufnr, root, query, start_row, stop_row, item
                 },
                 text = txt,
               },
-            })
+            }
+            enrich_item_semantics(item, find_binding_var_name(node, bufnr), project_units)
+            table.insert(items, item)
+            claim(claimed, sr, sc, er, ec)
+          end
+        end
+      elseif cname == "ident" then
+        if not is_ident_excluded(node) then
+          local name = vim.treesitter.get_node_text(node, bufnr)
+          local sym = env[name]
+          if sym then
+            local kind = "scalar"
+            local val = sym.value
+            local meta = {
+              is_int = sym.is_int,
+              text = name,
+              const_ref = {
+                name = name,
+                def_row = sym.def_row,
+                def_col = sym.def_col,
+              },
+            }
+            if type(val) == "table" then
+              meta.width = #val
+              if (#val == 3 or #val == 4) and all_in_01(val) then
+                kind = "color"
+                val = { val[1], val[2], val[3], val[4] or 1.0 }
+              else
+                kind = "vector"
+              end
+            end
+            local item = {
+              kind = kind,
+              row = sr,
+              col_start = sc,
+              end_row = er,
+              col_end = ec,
+              value = val,
+              meta = meta,
+            }
+            enrich_item_semantics(item, find_binding_var_name(node, bufnr), project_units)
+            table.insert(items, item)
             claim(claimed, sr, sc, er, ec)
           end
         end
@@ -646,6 +1464,8 @@ function M.scan(bufnr, first_row, last_row)
   local stop_row = last_row and math.min(line_count, last_row + 1) or -1
   local items = {}
 
+  local project_units = config.load_project_units(bufnr)
+
   if ft == "shaderlab" then
     local sl_query = get_query("shaderlab")
     local hl_query = get_query("hlsl")
@@ -662,7 +1482,8 @@ function M.scan(bufnr, first_row, last_row)
         local root = tree:root()
         local tr_sr, _, tr_er, _ = root:range()
         if tr_er >= start_row and tr_sr < effective_stop then
-          collect_shader_lang(bufnr, root, hl_query, start_row, stop_row, items)
+          local env_at = collect_symbols(bufnr, root)
+          collect_shader_lang(bufnr, root, hl_query, start_row, stop_row, items, env_at, project_units)
         end
       end
     end
@@ -670,7 +1491,9 @@ function M.scan(bufnr, first_row, last_row)
     local query = get_query(ft)
     if query then
       for _, tree in ipairs(parser:trees()) do
-        collect_shader_lang(bufnr, tree:root(), query, start_row, stop_row, items)
+        local root = tree:root()
+        local env_at = collect_symbols(bufnr, root)
+        collect_shader_lang(bufnr, root, query, start_row, stop_row, items, env_at, project_units)
       end
     end
   end

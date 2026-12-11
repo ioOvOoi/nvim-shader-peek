@@ -665,7 +665,27 @@ local function tokenize(str)
   return tokens
 end
 
-local function parse_tokens(tokens)
+local function lookup_env(env, name)
+  if type(env) ~= "table" or type(name) ~= "string" then
+    return nil
+  end
+  local entry = env[name]
+  if entry == nil then
+    return nil
+  end
+  if type(entry) == "table" and entry.value ~= nil then
+    local v = entry.value
+    local is_int = entry.is_int == true
+    return ok_val(type(v) == "number" and not is_int and to_f32(v) or v, is_int)
+  elseif type(entry) == "number" then
+    return ok_val(to_f32(entry), false)
+  elseif type(entry) == "table" then
+    return ok_val(entry, false)
+  end
+  return nil
+end
+
+local function parse_tokens(tokens, env)
   local pos = 1
   local function peek()
     return tokens[pos]
@@ -722,6 +742,10 @@ local function parse_tokens(tokens)
         end
         return cr, { is_call = true, name = t.text, args = arg_metas }
       end
+      local env_val = lookup_env(env, t.text)
+      if env_val then
+        return env_val, { is_const = true, text = t.text }
+      end
       local cval = CONSTANTS[t.text]
       if cval ~= nil then
         return ok_val(to_f32(cval), false), { is_const = true, text = t.text }
@@ -743,6 +767,19 @@ local function parse_tokens(tokens)
   end
 
   local function parse_postfix()
+    local cur = peek()
+    local next_tok = tokens[pos + 1]
+    local third_tok = tokens[pos + 2]
+    if cur and cur.kind == "ident" and next_tok and next_tok.kind == "." and third_tok and third_tok.kind == "ident" then
+      local dotted = cur.text .. "." .. third_tok.text
+      local dotted_val = lookup_env(env, dotted)
+      if dotted_val then
+        consume()
+        consume()
+        consume()
+        return dotted_val, { is_const = true, text = dotted }
+      end
+    end
     local r, m, err = parse_primary()
     if not r then
       return nil, nil, err
@@ -843,8 +880,9 @@ local function parse_tokens(tokens)
 end
 
 ---@param str string
+---@param env table|nil
 ---@return { ok: boolean, value: number|number[]|nil, is_int: boolean, reason: string? }
-function M.eval_text(str)
+function M.eval_text(str, env)
   if type(str) ~= "string" then
     return err_val("expected string")
   end
@@ -856,7 +894,7 @@ function M.eval_text(str)
   if #tokens == 0 then
     return err_val("empty expression")
   end
-  local res, _, parse_err = parse_tokens(tokens)
+  local res, _, parse_err = parse_tokens(tokens, env)
   if not res then
     return err_val(parse_err)
   end
@@ -956,10 +994,7 @@ local function find_unary_op(node, arg, bufnr)
   return nil
 end
 
----@param node TSNode
----@param bufnr integer
----@return { ok: boolean, value: number|number[]|nil, is_int: boolean, reason: string? }
-function M.eval_node(node, bufnr)
+local function eval_node_impl(node, bufnr, env)
   if not node then
     return err_val("nil node")
   end
@@ -970,6 +1005,10 @@ function M.eval_node(node, bufnr)
     return M.parse_number_literal(vim.treesitter.get_node_text(node, bufnr))
   elseif ntype == "identifier" then
     local name = vim.treesitter.get_node_text(node, bufnr)
+    local env_val = lookup_env(env, name)
+    if env_val then
+      return env_val
+    end
     local cval = CONSTANTS[name]
     if cval ~= nil then
       return ok_val(to_f32(cval), false)
@@ -978,7 +1017,7 @@ function M.eval_node(node, bufnr)
   elseif ntype == "parenthesized_expression" then
     for child in node:iter_children() do
       if child:named() then
-        return M.eval_node(child, bufnr)
+        return eval_node_impl(child, bufnr, env)
       end
     end
     return err_val("empty parenthesized expression")
@@ -996,7 +1035,7 @@ function M.eval_node(node, bufnr)
       return err_val("unary_expression missing argument")
     end
     local op = find_unary_op(node, arg, bufnr)
-    local arg_res = M.eval_node(arg, bufnr)
+    local arg_res = eval_node_impl(arg, bufnr, env)
     if not arg_res.ok then
       return arg_res
     end
@@ -1008,22 +1047,27 @@ function M.eval_node(node, bufnr)
       return err_val("binary_expression missing operand")
     end
     local op = find_binary_op(node, left, right, bufnr)
-    local lres = M.eval_node(left, bufnr)
+    local lres = eval_node_impl(left, bufnr, env)
     if not lres.ok then
       return lres
     end
-    local rres = M.eval_node(right, bufnr)
+    local rres = eval_node_impl(right, bufnr, env)
     if not rres.ok then
       return rres
     end
     return apply_binary(op, lres, rres)
   elseif ntype == "field_expression" then
+    local full_txt = vim.treesitter.get_node_text(node, bufnr)
+    local env_val = lookup_env(env, full_txt)
+    if env_val then
+      return env_val
+    end
     local arg = node:field("argument")[1]
     local fld = node:field("field")[1]
     if not arg or not fld then
       return err_val("field_expression missing argument or field")
     end
-    local arg_res = M.eval_node(arg, bufnr)
+    local arg_res = eval_node_impl(arg, bufnr, env)
     if not arg_res.ok then
       return arg_res
     end
@@ -1042,7 +1086,7 @@ function M.eval_node(node, bufnr)
         if ctype == "ERROR" or ctype == "MISSING" then
           return err_val("syntax error in call arguments")
         elseif ctype ~= "comment" then
-          local r = M.eval_node(child, bufnr)
+          local r = eval_node_impl(child, bufnr, env)
           if not r.ok then
             return r
           end
@@ -1052,10 +1096,60 @@ function M.eval_node(node, bufnr)
     end
     return eval_call(fn_name, arg_results)
   elseif ntype == "preproc_arg" then
-    return M.eval_text(vim.treesitter.get_node_text(node, bufnr))
+    return M.eval_text(vim.treesitter.get_node_text(node, bufnr), env)
   end
 
   return err_val("unsupported node type: " .. ntype)
+end
+
+---@param node TSNode
+---@param bufnr integer
+---@return { ok: boolean, value: number|number[]|nil, is_int: boolean, reason: string? }
+function M.eval_node(node, bufnr)
+  return eval_node_impl(node, bufnr, nil)
+end
+
+---@param node TSNode
+---@param bufnr integer
+---@param env table|nil
+---@return { ok: boolean, value: number|number[]|nil, is_int: boolean, reason: string? }
+function M.eval_node_with_env(node, bufnr, env)
+  return eval_node_impl(node, bufnr, env)
+end
+
+---在一维区间 [min_x, max_x] 上按指定步数采样表达式，返回 number[]。
+---@param expr_node_or_str TSNode|string
+---@param bufnr integer|nil
+---@param var_name string
+---@param min_x number|nil
+---@param max_x number|nil
+---@param steps integer|nil
+---@return number[]
+function M.sample_1d(expr_node_or_str, bufnr, var_name, min_x, max_x, steps)
+  min_x = min_x or 0.0
+  max_x = max_x or 1.0
+  steps = math.max(1, steps or 48)
+  local out = {}
+  local is_str = type(expr_node_or_str) == "string"
+  if not is_str then
+    bufnr = (bufnr == nil or bufnr == 0) and vim.api.nvim_get_current_buf() or bufnr
+  end
+
+  for i = 1, steps do
+    local t = steps > 1 and ((i - 1) / (steps - 1)) or 0.0
+    local x = min_x + (max_x - min_x) * t
+    local env = {
+      [var_name] = { value = x, is_int = false },
+    }
+    local res = is_str and M.eval_text(expr_node_or_str, env) or M.eval_node_with_env(expr_node_or_str, bufnr, env)
+    if res.ok and res.value ~= nil then
+      local v = type(res.value) == "table" and res.value[1] or res.value
+      if type(v) == "number" then
+        table.insert(out, v)
+      end
+    end
+  end
+  return out
 end
 
 return M
