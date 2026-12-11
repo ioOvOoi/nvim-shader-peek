@@ -309,7 +309,10 @@ local function collect_item_decor(item, cfg)
   end
 
   if feats.eval then
-    if kind == "expr" then
+    -- `expr` 是纯表达式，`range` 是 smoothstep/clamp 这类区间调用：
+    -- 两者都能折成一个数值。默认 bar_scope 不给 range 挂条，但结果仍要显示，
+    -- 否则 smoothstep(0.2, 0.8, 0.5) 在默认配置下什么都看不到。
+    if kind == "expr" or kind == "range" then
       if type(item.value) == "number" then
         if meta.is_int then
           eols[#eols + 1] = {

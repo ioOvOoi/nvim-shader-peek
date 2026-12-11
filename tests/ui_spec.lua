@@ -347,6 +347,35 @@ describe("shader-peek UI", function()
     assert.is_truthy(row2_eol:find("#define GAIN", 1, true))
   end)
 
+  it("renders the folded result of a range call under the default bar_scope", function()
+    local sp = require("shader-peek")
+    package.loaded["shader-peek.parse"] = {
+      health = function()
+        return true
+      end,
+      scan = function()
+        return {
+          {
+            kind = "range",
+            row = 0,
+            col_start = 20,
+            col_end = 44,
+            value = 0.5,
+            meta = { text = "smoothstep(0.2, 0.8, 0.5)" },
+          },
+        }
+      end,
+    }
+
+    local buf = new_buf({ "float r = smoothstep(0.2, 0.8, 0.5);" }, "hlsl")
+    sp.render_now(buf, "full")
+    local marks = vim.api.nvim_buf_get_extmarks(buf, sp.ns(), 0, -1, { details = true })
+
+    eq(1, #marks)
+    eq("eol", marks[1][4].virt_text_pos)
+    assert.is_truthy(marks[1][4].virt_text[1][1]:find("0.5", 1, true))
+  end)
+
   it("renders bars for bare scalar literals when bar_scope='all'", function()
     local sp = require("shader-peek")
     sp.setup({ bar_scope = "all" })
