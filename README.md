@@ -17,11 +17,18 @@ _OutlineWidth ("Outline Width", Range(0, 1)) = 0.03▁▁▁▁▁▁▁▁  [0,
 | 能力 | 说明 |
 |---|---|
 | 行内色块 | `float3` / `float4` / `half3` / `vec3` / Unity `Color` 属性 / `#define` 里的颜色，前面插入两格背景色 |
+| RGBA 双色块 | `alpha < 1` 时用 `▀`（上色下 `#808080` 灰底，`ambiwidth=double` 时回退空格），行尾附 `α<val>` |
 | 双色彩空间 hex | 行尾同时给线性与 sRGB 两种解：`L#ff8033 · s#ffbc7c`。终端色块只做相对比较，hex 才是数据 |
-| 标量条 | `▁▂▃▄▅▆▇█` 八级条，Unity `Range(min,max)` 附带百分比 |
-| 常量折叠 | `1.0/3.0` → `≈0.3333`，`PI*2` → `≈6.2832`，`smoothstep(0.2,0.8,0.5)` → `= 0.5` |
+| 标量条与对数条 | `▁▂▃▄▅▆▇█` 八级条，Unity `Range(min,max)` 附带百分比；跨数量级标量支持十进制对数条 + `1eN` |
+| 向量模检查 | 自动计算向量长度：`len 1.000 ✓` 或 `len 0.870 ⚠ 未归一化` |
+| 常量折叠与身份 | `1.0/3.0` → `≈0.3333`，识别 `2.2`（伽马）、`0.299/0.587/0.114`（Rec.601 luma）等已知常量 |
+| 单位声明 | 支持按变量名配置或 `.shader-peek.toml` 声明 `uv`/`world`/`deg`/`step`/`hz`/`log` 语义单位 |
 | 整型陷阱 | `1/3` → `= 0 (int)`，这类改错在 shader 里最难查 |
-| 键盘步进 | `<C-a>` / `<C-x>` 按小数位推步长：`0.05→0.04`、`12.3→12.4`。整数与 hex 交回原生 |
+| 结构常量保护 | `1.0 - x`、`* -1` 等方向常量禁止 `<C-a>`/`<C-x>` 误改，提供 `<leader>sf` 极性翻转 |
+| 曲线与调色板 | 展开行（`<leader>s<CR>`）显示 4 行 braille 传递曲线、sparkline、量化阶梯带、60 格 cosine palette 色带、调色板数组索引 |
+| 频率与区间端点 | `uv*8.0` / `_Time*2.0` 换算空间/时间频率；`smoothstep` 展开显示端点范围 |
+| 一致性与重构 | 同值出现次数 `×N` + `]s`/`[s` 跳转、`gd` 跳宏/常量定义、提取常量、保存前 diff、会话台账与 `#include` 影响 |
+| 键盘步进与锁分量 | `<C-a>` / `<C-x>` 按小数位推步长；`<leader>s1..4` 锁定向量第 N 分量；整数与 hex 交回原生 |
 | 可重放 | `.` 重复上一次调节，`3<C-a>` 走三步，Visual 多行一次改完且只算一步 undo |
 | 分量浮窗 | `<leader>ss` 打开，`h`/`l` 调、`H`/`L` 十倍、`j`/`k` 换分量、`<CR>` 提交、`q` 撤销 |
 
@@ -48,7 +55,15 @@ _OutlineWidth ("Outline Width", Range(0, 1)) = 0.03▁▁▁▁▁▁▁▁  [0,
 
 ```lua
 require("shader-peek").setup({
-  features = { swatch = true, bar = true, eval = true, adjust = true, float = true, refactor = false },
+  features = {
+    swatch = true,
+    bar = true,
+    eval = true,
+    adjust = true,
+    float = true,
+    curve = true,
+    refactor = true,
+  },
   filetypes = { "hlsl", "glsl", "shaderlab", "gdshader" },
   color_space = "auto",   -- "auto" | "linear" | "srgb"：只影响行尾先显示哪个
   precision = 4,          -- 常量折叠显示几位有效数字
@@ -57,14 +72,37 @@ require("shader-peek").setup({
   bar_width = 8,
   bar_scope = "parameters", -- "parameters"：只给属性与宏挂条；"all"：任何标量都挂
   color_scope = "constructors", -- "constructors" | "all"
+  units = {},             -- 按变量名配置单位与量程，如 { _OutlineWidth = { unit = "uv", range = { 0, 0.2 } } }
+  unit_file = ".shader-peek.toml", -- 项目级单位配置文件名
   keymaps = {
     enable = true,
     adjust_next = "<C-a>",
     adjust_prev = "<C-x>",
     float_open = "<leader>ss",
+    expand_line = "<leader>s<CR>",
+    flip_polarity = "<leader>sf",
+    next_same = "]s",
+    prev_same = "[s",
+    goto_def = "gd",
+    lock_comp_prefix = "<leader>s", -- <leader>s1..4 锁定第 N 分量
   },
   limits = { max_lines = 20000, max_marks = 2000 },
 })
+```
+
+### 项目级单位配置（`.shader-peek.toml`）
+
+在项目根目录放置 `.shader-peek.toml` 可声明参数单位、量程与对数刻度：
+
+```toml
+[units._OutlineWidth]
+unit = "uv"
+min = 0.0
+max = 0.2
+
+[units._LightIntensity]
+unit = "log"
+scale = "log"
 ```
 
 `bar_scope = "parameters"` 是刻意的默认值：`(nDotL + 1.0) * 0.5` 里的 `1.0` 和 `0.5` 是结构常量，给它们挂条会把代码挤满，也会诱导你改错东西。
@@ -73,10 +111,19 @@ require("shader-peek").setup({
 
 | 命令 / 键位 | 作用 |
 |---|---|
-| `:ShaderPeekToggle [feature]` | 开关全部或单个 feature（`swatch` `bar` `eval` `adjust` `float` `refactor`） |
+| `:ShaderPeekToggle [feature]` | 开关全部或单个 feature（`swatch` `bar` `eval` `adjust` `float` `curve` `refactor`） |
 | `:ShaderPeekHealth` | 列出模块、解析器、当前 buffer 站点数 |
-| `<C-a>` / `<C-x>` | 浮点按小数位步进；整数、hex 走原生；支持 `[count]`、`.`、Visual |
+| `:ShaderPeekDiff` | 对比当前 buffer 常量改动并填充 quickfix |
+| `:ShaderPeekLedger` | 打开会话内常量改动台账（支持 `d`/`u` 逐条回退） |
+| `:ShaderPeekInclude` | 扫描当前文件宏/常量的 `#include` 影响范围 |
+| `:ShaderPeekExtract` | 将光标处字面量提取为 `const` / `static const` |
+| `<C-a>` / `<C-x>` | 浮点按小数位步进；结构常量只警告不改；整数、hex 走原生；支持 `[count]`、`.`、Visual |
 | `<leader>ss` | 分量浮窗 |
+| `<leader>s<CR>` | 展开/收起当前行详情与 `virt_lines`（braille 曲线、palette 色带等） |
+| `<leader>s1`..`4` | 锁定当前行向量第 1..4 分量供 `<C-a>`/`<C-x>` 调节 |
+| `<leader>sf` | 翻转结构常量极性（`1.0 - x` ↔ `x`、`* -1` ↔ `* 1`） |
+| `]s` / `[s` | 跳到下一个/上一个同值站点 |
+| `gd` | 跳转到引用的 `#define` / `static const` 定义 |
 
 `<C-a>` 只对「参数型」站点生效：属性默认值、`#define` 的值、初始化式里的字面量。裸的表达式常量不调。
 

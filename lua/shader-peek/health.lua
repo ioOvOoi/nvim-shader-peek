@@ -9,6 +9,14 @@ local CORE = {
   "shader-peek.step",
 }
 
+local EXTRAS = {
+  "shader-peek.semantics",
+  "shader-peek.curve",
+  "shader-peek.refactor",
+  "shader-peek.ledger",
+  "shader-peek.include",
+}
+
 local function check_core(report)
   local sp = require("shader-peek")
   local ok_all = true
@@ -25,6 +33,21 @@ local function check_core(report)
     end
   end
   return ok_all
+end
+
+local function check_extras(report)
+  local sp = require("shader-peek")
+  local info_fn = type(report.info) == "function" and report.info or report.warn
+  for _, name in ipairs(EXTRAS) do
+    local ok, mod = pcall(sp.require_opt, name)
+    if ok and mod then
+      report.ok("M2/M3 模块就绪: " .. name)
+    elseif ok and not mod then
+      info_fn("M2/M3 模块未加载（可选）: " .. name)
+    else
+      report.error("M2/M3 模块加载报错: " .. name .. " -> " .. tostring(mod))
+    end
+  end
 end
 
 ---收集汇总信息，供 :ShaderPeekHealth 弹窗/通知展示。
@@ -48,6 +71,17 @@ function M.summary(bufnr)
     end
   end
   lines[#lines + 1] = ("core: %s"):format(#missing == 0 and "all loaded" or ("missing: " .. table.concat(missing, ", ")))
+
+  local missing_extras = {}
+  for _, name in ipairs(EXTRAS) do
+    local ok, mod = pcall(sp.require_opt, name)
+    if not ok or not mod then
+      missing_extras[#missing_extras + 1] = name
+    end
+  end
+  lines[#lines + 1] = ("extras(M2/M3): %s"):format(
+    #missing_extras == 0 and "all loaded" or ("missing: " .. table.concat(missing_extras, ", "))
+  )
 
   local ft = vim.api.nvim_buf_is_valid(bufnr) and vim.bo[bufnr].filetype or ""
   lines[#lines + 1] = ("buffer #%d filetype=%q"):format(bufnr, ft)
@@ -86,6 +120,7 @@ function M.check()
   end
 
   check_core(h)
+  check_extras(h)
 
   for _, lang in ipairs({ "hlsl", "glsl", "shaderlab", "gdshader" }) do
     local ok = pcall(vim.treesitter.language.inspect, lang)

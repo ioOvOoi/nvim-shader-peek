@@ -25,7 +25,8 @@
       eval = true,
       adjust = true,
       float = true,
-      refactor = false,
+      curve = true,
+      refactor = true,
     },
     filetypes = { "hlsl", "glsl", "shaderlab", "gdshader" },
     color_space = "auto", -- "auto" | "linear" | "srgb"
@@ -33,14 +34,30 @@
     debounce_ms = 120,
     swatch_width = 2,
     bar_width = 8,
+    units = {},
+    unit_file = ".shader-peek.toml",
     keymaps = {
       enable = true,
       adjust_next = "<C-a>",
       adjust_prev = "<C-x>",
       float_open = "<leader>ss",
+      expand_line = "<leader>s<CR>",
+      flip_polarity = "<leader>sf",
+      next_same = "]s",
+      prev_same = "[s",
+      goto_def = "gd",
+      lock_comp_prefix = "<leader>s",
     },
     limits = { max_lines = 20000, max_marks = 2000 },
   })
+<
+
+项目根目录可放置 `.shader-peek.toml` 声明单位与对数刻度：
+>toml
+  [units._OutlineWidth]
+  unit = "uv"
+  min = 0.0
+  max = 0.2
 <
 
 ==============================================================================
@@ -48,20 +65,41 @@
 
 仅在 `config.filetypes` 命中的 buffer 内注册以下映射：
 
-  `<C-a>` / `<C-x>`     浮点常量智能步进；整数与 hex 交回原生 `<C-a>`/`<C-x>`。
+  `<C-a>` / `<C-x>`     浮点常量智能步进；结构常量只警告不改；整数与 hex 交回原生。
                         支持 `[count]` 与 `.` 重放；Visual 模式下对选区行批量调节。
   `<leader>ss`          打开分量浮窗：
                         `h`/`l` 微调，`H`/`L` ×10，`j`/`k` 切换分量，
                         `<CR>` 提交，`q`/`<Esc>` 撤销并关闭。
+  `<leader>s<CR>`       展开/收起当前行详情（braille 曲线、palette 色带、区间端点等）。
+  `<leader>s1`..`4`     锁定当前行向量第 1..4 分量供 `<C-a>`/`<C-x>` 调节。
+  `<leader>sf`          翻转结构常量极性（`1.0 - x` <-> `x`、`* -1` <-> `* 1`）。
+  `]s` / `[s`           跳到下一个/上一个同值站点。
+  `gd`                  跳转到引用的 `#define` / `static const` 定义。
 
 命令：
                                                          *:ShaderPeekToggle*
   `:ShaderPeekToggle [feature]`
-      切换全部或单个 feature（`swatch|bar|eval|adjust|float|refactor`）。
+      切换全部或单个 feature（`swatch|bar|eval|adjust|float|curve|refactor`）。
 
                                                          *:ShaderPeekHealth*
   `:ShaderPeekHealth`
-      显示 core 模块状态、Treesitter parser 与当前 buffer 站点数。
+      显示 core/M2/M3 模块状态、Treesitter parser 与当前 buffer 站点数。
+
+                                                           *:ShaderPeekDiff*
+  `:ShaderPeekDiff`
+      对比当前 buffer 常量改动并输出到 quickfix 列表。
+
+                                                         *:ShaderPeekLedger*
+  `:ShaderPeekLedger`
+      打开会话内常量改动台账，支持 `d`/`u` 逐条回退。
+
+                                                        *:ShaderPeekInclude*
+  `:ShaderPeekInclude`
+      分析当前文件宏/常量的 `#include` 影响范围。
+
+                                                        *:ShaderPeekExtract*
+  `:ShaderPeekExtract`
+      将光标处字面量提取为 `const` / `static const`。
 
 ==============================================================================
 4. 健康检查与排障                                       *shader-peek-health*

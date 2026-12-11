@@ -6,7 +6,7 @@ local NS_NAME = "shader_peek"
 
 -- 仅在 core 的 config.lua 缺席时使用。数值与 docs/CONTRACT.md 的「config.lua 默认值」一致。
 local FALLBACK_DEFAULTS = {
-  features = { swatch = true, bar = true, eval = true, adjust = true, float = true, refactor = false },
+  features = { swatch = true, bar = true, eval = true, adjust = true, float = true, curve = true, refactor = true },
   filetypes = { "hlsl", "glsl", "shaderlab", "gdshader" },
   color_space = "auto", -- "auto" | "linear" | "srgb"
   bar_scope = "parameters", -- "parameters" | "all"
@@ -15,9 +15,24 @@ local FALLBACK_DEFAULTS = {
   debounce_ms = 120,
   swatch_width = 2,
   bar_width = 8,
-  keymaps = { enable = true, adjust_next = "<C-a>", adjust_prev = "<C-x>", float_open = "<leader>ss" },
+  units = {},
+  unit_file = ".shader-peek.toml",
+  keymaps = {
+    enable = true,
+    adjust_next = "<C-a>",
+    adjust_prev = "<C-x>",
+    float_open = "<leader>ss",
+    expand_line = "<leader>s<CR>",
+    flip_polarity = "<leader>sf",
+    next_same = "]s",
+    prev_same = "[s",
+    goto_def = "gd",
+    lock_comp_prefix = "<leader>s",
+  },
   limits = { max_lines = 20000, max_marks = 2000 },
 }
+
+M._expanded = {}
 
 -- core 模块里初始化必需的几个。缺任何一个都不阻断 UI 装载，但会明确报告。
 local CORE_MODULES = {
@@ -106,7 +121,7 @@ function M.ns()
 end
 
 ---feature 名白名单，供命令补全与 :ShaderPeekToggle 校验。
-M.features = { "swatch", "bar", "eval", "adjust", "float", "refactor" }
+M.features = { "swatch", "bar", "eval", "adjust", "float", "curve", "refactor" }
 
 ---当前 buffer 是否受本插件管理（filetype 命中且至少一个装饰/调节 feature 开）。
 ---@param bufnr integer|nil
@@ -127,13 +142,32 @@ function M.enabled(bufnr)
     return false
   end
   local f = M.config.features
-  return (f.swatch or f.bar or f.eval or f.adjust or f.float or f.refactor) == true
+  return (f.swatch or f.bar or f.eval or f.adjust or f.float or f.curve or f.refactor) == true
 end
 
 ---装饰是否应该产生 extmark（float 单独算，它没有常驻装饰）。
 function M.decor_enabled()
   local f = M.config.features
-  return f.swatch or f.bar or f.eval
+  return f.swatch or f.bar or f.eval or f.curve
+end
+
+---切换指定行（默认光标行）的展开详情状态。
+---@param bufnr integer|nil
+---@param row integer|nil 0-indexed
+---@return boolean expanded
+function M.toggle_expand(bufnr, row)
+  bufnr = (bufnr and bufnr ~= 0) and bufnr or vim.api.nvim_get_current_buf()
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    return false
+  end
+  row = row ~= nil and row or (vim.api.nvim_win_get_cursor(0)[1] - 1)
+  M._expanded[bufnr] = M._expanded[bufnr] or {}
+  local next_state = not M._expanded[bufnr][row]
+  M._expanded[bufnr][row] = next_state and true or nil
+  if M._setup_done then
+    M.render_now(bufnr, "full")
+  end
+  return next_state
 end
 
 ---把 buffer 绑定到 UI：注册 buffer-local 映射，并做一次全量渲染。
@@ -163,7 +197,7 @@ function M.rebind(bufnr)
   end
   local adjust = require("shader-peek.adjust")
   local float = require("shader-peek.float")
-  if M.config.features.adjust and M.config.keymaps.enable then
+  if M.config.keymaps.enable and (M.config.features.adjust or M.config.features.refactor or M.decor_enabled()) then
     adjust.bind(bufnr)
   else
     adjust.unbind(bufnr)
@@ -323,6 +357,42 @@ function M.register_commands()
   end, {
     desc = "显示 shader-peek 运行状态与 parser 检查结果",
   })
+
+  local function run_opt(mod_name, fn_name, label)
+    if not M._setup_done then
+      M.setup()
+    end
+    local mod = require_opt(mod_name)
+    if not mod or type(mod[fn_name]) ~= "function" then
+      vim.notify("shader-peek: " .. label .. " 不可用（缺少 " .. mod_name .. "）", vim.log.levels.WARN)
+      return
+    end
+    mod[fn_name](vim.api.nvim_get_current_buf())
+  end
+
+  vim.api.nvim_create_user_command("ShaderPeekDiff", function()
+    run_opt("shader-peek.refactor", "pre_save_diff", "保存前 diff")
+  end, {
+    desc = "对比当前 buffer 常量改动并输出到 quickfix",
+  })
+
+  vim.api.nvim_create_user_command("ShaderPeekLedger", function()
+    run_opt("shader-peek.ledger", "open_panel", "改动台账")
+  end, {
+    desc = "打开会话内常量改动台账",
+  })
+
+  vim.api.nvim_create_user_command("ShaderPeekInclude", function()
+    run_opt("shader-peek.include", "open_panel", "include 影响分析")
+  end, {
+    desc = "分析当前文件宏/常量的 #include 影响范围",
+  })
+
+  vim.api.nvim_create_user_command("ShaderPeekExtract", function()
+    run_opt("shader-peek.refactor", "extract_const", "提取为常量")
+  end, {
+    desc = "将光标处字面量提取为 const / static const",
+  })
 end
 
 ---@param opts table|nil
@@ -335,6 +405,7 @@ function M.setup(opts)
   M._kind = M._kind or {}
   M._attached = M._attached or {}
   M._rendered = M._rendered or {}
+  M._expanded = M._expanded or {}
   M._setup_done = true
   M.register_commands()
 
@@ -407,6 +478,11 @@ function M.setup(opts)
       end
       M._attached[args.buf] = nil
       M._rendered[args.buf] = nil
+      M._expanded[args.buf] = nil
+      local ledger = require_opt("shader-peek.ledger")
+      if ledger and type(ledger.clear) == "function" then
+        pcall(ledger.clear, args.buf)
+      end
     end,
   })
 

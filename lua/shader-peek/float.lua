@@ -108,8 +108,41 @@ local function render_float()
   if meta.origin then
     header = header .. "  " .. meta.origin
   end
+  if type(meta.known_const) == "string" and meta.known_const ~= "" then
+    header = header .. "  ⟵ " .. meta.known_const
+  end
   lines[1] = header
-  lines[2] = string.rep("─", 36)
+
+  local info_parts = {}
+  if type(meta.unit_desc) == "string" and meta.unit_desc ~= "" then
+    info_parts[#info_parts + 1] = meta.unit_desc
+  end
+  if st.item.kind == "vector" or type(meta.vector_len) == "number" then
+    local sum = 0
+    local count = 0
+    for _, c in ipairs(st.comps) do
+      local cv = tonumber(((c.text or ""):gsub("[fFhH]$", "")))
+      if cv then
+        sum = sum + cv * cv
+        count = count + 1
+      end
+    end
+    local vlen = count > 0 and math.sqrt(sum) or meta.vector_len
+    if type(vlen) == "number" then
+      local norm = math.abs(vlen - 1) < 1e-3
+      info_parts[#info_parts + 1] = norm and ("len %.3f ✓"):format(vlen) or ("len %.3f ⚠ 未归一化"):format(vlen)
+    end
+  end
+  if #info_parts > 0 then
+    lines[#lines + 1] = table.concat(info_parts, "  ·  ")
+  end
+
+  local width = 48
+  for _, l in ipairs(lines) do
+    width = math.max(width, vim.fn.strdisplaywidth(l) + 2)
+  end
+  local sep = string.rep("─", math.min(width - 2, 72))
+  lines[#lines + 1] = sep
 
   for i, c in ipairs(st.comps) do
     local prefix = (i == st.idx) and "▶ " or "  "
@@ -120,10 +153,12 @@ local function render_float()
       local filled = math.floor(t * 8 + 0.5)
       bar = "  [" .. string.rep("█", filled) .. string.rep("░", 8 - filled) .. "]"
     end
-    lines[#lines + 1] = ("%s%s: %-12s%s"):format(prefix, c.label, c.text, bar)
+    local row_line = ("%s%s: %-12s%s"):format(prefix, c.label, c.text, bar)
+    width = math.max(width, vim.fn.strdisplaywidth(row_line) + 2)
+    lines[#lines + 1] = row_line
   end
 
-  lines[#lines + 1] = string.rep("─", 36)
+  lines[#lines + 1] = sep
   lines[#lines + 1] = "h/l 微调  H/L ×10  j/k 切分量  <CR> 提交  q 取消"
 
   vim.bo[st.buf].modifiable = true
@@ -135,7 +170,7 @@ local function render_float()
       relative = "cursor",
       row = 1,
       col = 0,
-      width = 48,
+      width = math.min(width, 80),
       height = #lines,
     })
   end
@@ -169,7 +204,8 @@ local function nudge(delta_mul)
     return
   end
 
-  local diff = #repl - #c.text
+  local old_text = c.text
+  local diff = #repl - #old_text
   if st.joined then
     join_undo(st.src_buf)
   end
@@ -178,6 +214,20 @@ local function nudge(delta_mul)
   st.writes = (st.writes or 0) + 1
   c.col_end = c.col_start + #repl
   c.text = repl
+
+  local ledger = sp.require_opt("shader-peek.ledger")
+  if ledger and type(ledger.record) == "function" then
+    local meta = st.item.meta or {}
+    pcall(ledger.record, st.src_buf, {
+      row = c.row,
+      name = meta.origin or meta.name or (c.label ~= "val" and c.label) or st.item.kind or "const",
+      old_text = old_text,
+      new_text = repl,
+      col_start = c.col_start,
+      col_end = c.col_end,
+      time = os.time(),
+    })
+  end
 
   -- 同一行后续分量的列偏移同步平移。
   if diff ~= 0 then
