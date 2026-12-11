@@ -463,4 +463,114 @@ describe("shader-peek UI", function()
     eq(1, #eols_by_row[2])
     assert.is_truthy(eols_by_row[2][1]:find("100%", 1, true))
   end)
+
+  -- 缺陷 2：`#define TINT float3(...)` 的 value 是表格，旧的兜底会 tostring 出 `table: 0x...`。
+  it("renders macro color arrays as swatch + hex, never as tostring(table)", function()
+    local sp = require("shader-peek")
+    package.loaded["shader-peek.parse"] = {
+      health = function()
+        return true
+      end,
+      scan = function()
+        return {
+          {
+            kind = "macro",
+            row = 0,
+            col_start = 14,
+            col_end = 35,
+            value = { 1, 0.5, 0.2, 1.0 },
+            -- 故意不设 meta.is_color：长度 ≥3 的全数值数组本身就应当按颜色处理。
+            meta = { origin = "#define TINT", width = 4 },
+          },
+        }
+      end,
+    }
+
+    local buf = new_buf({ "#define TINT float3(1, 0.5, 0.2)" }, "hlsl")
+    sp.render_now(buf, "full")
+    local marks = vim.api.nvim_buf_get_extmarks(buf, sp.ns(), 0, -1, { details = true })
+
+    local has_swatch = false
+    local eol_text = nil
+    for _, m in ipairs(marks) do
+      local d = m[4]
+      if d.virt_text_pos == "inline" then
+        local chunk = d.virt_text[1]
+        assert.is_truthy(chunk[2], "inline chunk 必须有高亮组")
+        assert.is_truthy(chunk[2]:match("^ShaderPeek"), "inline 色块必须用 ShaderPeek* 高亮组")
+        has_swatch = true
+      elseif d.virt_text_pos == "eol" then
+        eol_text = d.virt_text[1][1]
+      end
+    end
+
+    assert.is_true(has_swatch, "宏里的颜色必须渲染出色块")
+    assert.is_truthy(eol_text, "宏颜色必须在行尾给出注解")
+    assert.is_nil(eol_text:find("table:", 1, true), "行尾绝不能出现 table: 0x... 地址")
+    assert.is_truthy(eol_text:find("#define TINT", 1, true) or eol_text:find("L#", 1, true))
+    assert.is_truthy(eol_text:find("L#", 1, true), "行尾必须给出 hex")
+  end)
+
+  -- 缺陷 1：三次 `l` 后 `q` 取消，源 buffer 必须与打开前逐字节一致。
+  it("cancels a float session back to the exact pre-open buffer after 3 nudges", function()
+    local tr = function(s)
+      return vim.api.nvim_replace_termcodes(s, true, false, true)
+    end
+    local buf = new_buf({ "float3 c = float3(0.50, 0.20, 0.10);" }, "hlsl")
+    local before = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    vim.api.nvim_win_set_cursor(0, { 1, 19 })
+
+    local float = require("shader-peek.float")
+    float.open()
+    assert.is_not_nil(float._state)
+    for _ = 1, 3 do
+      vim.api.nvim_feedkeys(tr("l"), "mx", false)
+      vim.wait(50)
+    end
+    eq({ "float3 c = float3(0.53, 0.20, 0.10);" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+
+    vim.api.nvim_feedkeys(tr("q"), "mx", false)
+    vim.wait(50)
+    assert.is_nil(float._state)
+    eq(before, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+  end)
+
+  -- 缺陷 1：三次 `l` 后 `<CR>` 提交，一次 `u` 必须回到打开前的值。
+  it("undoes a committed float session with a single u after <CR>", function()
+    local tr = function(s)
+      return vim.api.nvim_replace_termcodes(s, true, false, true)
+    end
+    local buf = new_buf({ "float3 c = float3(0.50, 0.20, 0.10);" }, "hlsl")
+    local before = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    vim.api.nvim_win_set_cursor(0, { 1, 19 })
+
+    local float = require("shader-peek.float")
+    float.open()
+    for _ = 1, 3 do
+      vim.api.nvim_feedkeys(tr("l"), "mx", false)
+      vim.wait(50)
+    end
+    eq({ "float3 c = float3(0.53, 0.20, 0.10);" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+
+    vim.api.nvim_feedkeys(tr("<CR>"), "mx", false)
+    vim.wait(50)
+    assert.is_nil(float._state)
+    eq(buf, vim.api.nvim_get_current_buf())
+
+    vim.api.nvim_feedkeys(tr("u"), "mx", false)
+    vim.wait(50)
+    eq(before, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+  end)
+
+  -- 缺陷 3：`:colorscheme` / `hi clear` 后 ShaderPeek* 高亮组必须重建。
+  it("rebuilds ShaderPeek highlight groups after :colorscheme", function()
+    vim.cmd("hi clear")
+    eq({}, vim.api.nvim_get_hl(0, { name = "ShaderPeekResult", link = false }))
+
+    vim.cmd("doautocmd ColorScheme")
+    vim.wait(50)
+
+    local hl = vim.api.nvim_get_hl(0, { name = "ShaderPeekResult", link = false })
+    assert.is_truthy(hl.fg or hl.bg, "ShaderPeekResult 必须重新有 fg 或 bg")
+  end)
 end)

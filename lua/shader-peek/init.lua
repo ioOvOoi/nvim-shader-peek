@@ -410,7 +410,8 @@ function M.setup(opts)
     end,
   })
 
-  -- 颜色高亮组缓存清理：color.lua 若提供 clear_cache，只清它自己的命名空间缓存。
+  -- 颜色高亮组重建：`:colorscheme` / `hi clear` 会抹掉所有 ShaderPeek* 组与动态量化组，
+  -- 必须强制重建（setup_hl(true) 同时清空量化缓存），再请掉渲染记忆重画已挂载的 buffer。
   vim.api.nvim_create_autocmd("ColorScheme", {
     group = aug,
     callback = function()
@@ -418,9 +419,17 @@ function M.setup(opts)
       if color and type(color.clear_cache) == "function" then
         pcall(color.clear_cache)
       end
-      local decor = require("shader-peek.decor")
-      decor.setup_hl()
-      M.refresh()
+      require("shader-peek.decor").setup_hl(true)
+      -- changedtick 没变，不清掉 _rendered 的话 BufEnter 会认定“已渲染”而不重画。
+      for buf in pairs(M._attached) do
+        if vim.api.nvim_buf_is_valid(buf) then
+          M._rendered[buf] = nil
+          M.refresh(buf)
+        end
+      end
+      local cur = vim.api.nvim_get_current_buf()
+      M._rendered[cur] = nil
+      M.refresh(cur)
     end,
   })
 

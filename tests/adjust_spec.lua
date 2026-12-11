@@ -89,4 +89,31 @@ describe("shader-peek.adjust 右侧查找", function()
     eq(55, left.col_start)
     eq("0.03", left.text)
   end)
+
+  it("连续 3 次 <C-a> 是 3 个 undo 步，一次 u 只回退最后一次", function()
+    local lines = vim.deepcopy(SHADERLAB_LINES)
+    lines[PROP_ROW + 1] = '        _OutlineWidth ("Outline Width", Range(0, 1)) = 0.05'
+    local buf = new_buf(lines, "shaderlab")
+    vim.api.nvim_win_set_cursor(0, { PROP_ROW + 1, 52 })
+    for _ = 1, 3 do
+      -- 强制结束上一个 undo 块，确保每次按键都是独立的 undo 步。
+      vim.o.undolevels = vim.o.undolevels
+      vim.api.nvim_feedkeys(tr("<C-a>"), "mx", false)
+      vim.wait(20)
+    end
+    eq('        _OutlineWidth ("Outline Width", Range(0, 1)) = 0.08', get_line(buf, PROP_ROW))
+
+    vim.o.undolevels = vim.o.undolevels
+    vim.cmd("undo")
+    eq('        _OutlineWidth ("Outline Width", Range(0, 1)) = 0.07', get_line(buf, PROP_ROW))
+  end)
+
+  it("Visual 选中两行纯整数后 <C-a> 走原生，两个整数都 +1", function()
+    local buf = new_buf({ "int k = 10;", "int m = 20;" }, "hlsl")
+    vim.api.nvim_win_set_cursor(0, { 1, 0 })
+    vim.api.nvim_feedkeys(tr("Vj<C-a>"), "mx", false)
+    vim.wait(50)
+    eq("int k = 11;", get_line(buf, 0))
+    eq("int m = 21;", get_line(buf, 1))
+  end)
 end)

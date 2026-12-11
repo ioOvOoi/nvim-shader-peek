@@ -135,8 +135,8 @@ M.format_like(original, value)
 
 规则：
 
-- 步长 = `10^(floor(log10|v|) - 2)`；`v == 0` 时 `0.01`。
-- `0.05` → `0.0001`？**不**。要求：`0.05` 步长 `0.01`，`0.5` 步长 `0.01`，`12.3` 步长 `0.1`，`120` 走原生（整数不进本模块）。
+- 步长按**字面量文本的小数位**推导，不按数量级：`0.05` → `0.01`，`0.5` → `0.1`，`12.3` → `0.1`，`120` 走原生（整数不进本模块）。科学计数法按 `10^(指数 - 小数位)` 推导。
+- 早期草稿里的 `10^(floor(log10|v|) - 2)` 是错的（对 `0.05` 会给 `1e-4`，和自己给的样例自相矛盾），已废弃。
 - `format_like` 保留小数位数与 `f`/`h` 后缀：`"0.50f"` + 0.51 → `"0.51f"`。
 
 ## UI 侧约定（Worker 2 用）
@@ -145,7 +145,8 @@ M.format_like(original, value)
 - 色块字符：空格 + `guibg`。宽度 = `config.swatch_width`（默认 2）。
 - 标量条：`▁▂▃▄▅▆▇█`，宽度 = `config.bar_width`（默认 8）。
 - 刷新：`InsertEnter` 清空，`InsertLeave` 重建，`TextChanged`/`TextChangedI` 只重建改动行 ±1，`config.debounce_ms`（默认 120）。
-- `<C-a>`/`<C-x>`：`expr=true`；整数与 hex 返回原键；浮点走 `step`；写 buffer 用 `nvim_buf_set_text`；重放用 `operatorfunc` + `g@l`；浮窗写前 `pcall(vim.cmd, "undojoin")`。
+- `<C-a>`/`<C-x>`：**不用 `expr=true`**。实测 expr 映射在 `textlock` 下执行，无法 `nvim_buf_set_text`，返回 `<Cmd>…<CR>` 会被静默忽略。改用普通回调：整数与 hex 用 `normal!` 回退原生；浮点走 `step` 并用 `nvim_buf_set_text` 写回；重放用 `operatorfunc` + `g@l`；`undojoin` 只在**单次 operator 调用内部**合并，跨按键绝不合并。
+- 只调「参数型」站点：`kind` 为 `property` / `macro` / 初始化式里的字面量。裸字面量（`(nDotL + 1.0)` 里的 `1.0`）默认不调、不挂条，避免把结构常量改坏。
 - 只在自己的 feature 开启且 `filetype` 在 `config.filetypes` 内时注册。
 
 ## config.lua 默认值
@@ -168,10 +169,13 @@ M.format_like(original, value)
 
 ## 验收口径
 
+行号一律写成 **1 索引**，`Item.row` 是 **0 索引**，两者差 1，别再混用。
+
 - `nvim --headless -u tests/minimal_init.lua -c "PlenaryBustedDirectory tests/ {minimal_init='tests/minimal_init.lua'}"` 全绿。
-- 真实样本：`A:\Workspace\L01_Builtin\Assets\Art\L01_RampTexOutLine.shader`
-  - 第 5 行 `_BaseColor ("Base Color", Color) = (1, 1, 1, 1)` 产生一个 `kind=="property"` 站点
-  - 第 7 行 `Range(0, 1)) = 0.03` 产生 `meta.range = {min=0, max=1}`
-  - HLSL 段第 93 行 `float4(1, 0, 0, 1)` 产生一个 `kind=="color"` 站点
-- `A:\Workspace\L01_Builtin\Assets\Art\UnlitColor.shader` 第 8 行 `_Color ("Base Color", Color) = (1, 1, 1, 1)` 同上。
-- 5000 行文件 500 个 extmark 重绘 < 5 ms（计时脚本，不进断言）。
+- 仓库内 `tests/fixtures/` 是验收基准，必须随仓库存在。真实工程样本只做可选冒烟，缺目录时跳过不失败：
+  - `A:\Workspace\L01_Builtin\Assets\Art\L01_RampTexOutLine.shader` 第 5 行（row 4）`_BaseColor ("Base Color", Color) = (1, 1, 1, 1)` 产生一个 `kind=="property"` 站点
+  - 同文件第 8 行（row 7）`Range(0, 1)) = 0.03` 产生 `meta.range = {min=0, max=1}`
+  - 同文件第 94 行（row 93）`float4(1, 0, 0, 1)` 产生一个 `kind=="color"` 站点
+  - `A:\Workspace\L01_Builtin\Assets\Art\UnlitColor.shader` 第 7 行（row 6）`_Color ("Base Color", Color) = (1, 1, 1, 1)` 同上
+- `glsl` parser 装与不装都不能改变测试结果：装了就断言可用，没装就断言优雅降级。
+- 5000 行 / 1000 个 extmark 的 `decor.render` 实测约 228 ms（全量首绘），`redraw` 0.47 ms；交互期只重绘改动行 ±1。

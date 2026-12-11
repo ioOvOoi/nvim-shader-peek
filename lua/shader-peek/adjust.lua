@@ -8,8 +8,6 @@ local M = {}
 -- 最近一次调节参数，供 `.` 重放（重放不再经过映射）。
 M._last = nil
 M._pending = nil
--- 记录每个 buffer 上一次由本模块写入后的 changedtick，用于 undojoin。
-M._tick = {}
 
 local function termcodes(s)
   return vim.api.nvim_replace_termcodes(s, true, false, true)
@@ -146,18 +144,21 @@ local function adjustable(hit)
   return M.is_float(hit.text)
 end
 
----写一块 buffer 文本；连续写入用 undojoin 合成一步 undo。
-local function write(bufnr, row, cs, ce, repl)
-  local tick = vim.api.nvim_buf_get_changedtick(bufnr)
-  if M._tick[bufnr] == tick then
+---写一块 buffer 文本。joined 为 true 时并入上一步 undo，只用于同一次
+---operator() 调用内的多次写回（多行 visual）；跨按键始终分开成新的 undo 步。
+local function write(bufnr, row, cs, ce, repl, joined)
+  if joined then
     pcall(vim.cmd, "undojoin")
+  else
+    -- 强制收尾上一个 undo 块：即使上一笔改动来自 Lua/API（尚未 u_sync），
+    -- 本次调节也自成一步，不会把别人的改动一起撤掉。
+    vim.o.undolevels = vim.o.undolevels
   end
   vim.api.nvim_buf_set_text(bufnr, row, cs, row, ce, { repl })
-  M._tick[bufnr] = vim.api.nvim_buf_get_changedtick(bufnr)
 end
 
 ---对单个命中点算新值并写回。返回新的起始列与结束列。
-local function apply_hit(bufnr, hit, dir, count, step_mod)
+local function apply_hit(bufnr, hit, dir, count, step_mod, joined)
   local text = hit.text
   local v = tonumber((text:gsub("[fFhH]$", "")))
   if not v then
@@ -169,7 +170,7 @@ local function apply_hit(bufnr, hit, dir, count, step_mod)
   if repl == text then
     return nil
   end
-  write(bufnr, hit.row, hit.col_start, hit.col_end, repl)
+  write(bufnr, hit.row, hit.col_start, hit.col_end, repl, joined)
   return hit.col_start, hit.col_start + #repl
 end
 
@@ -217,10 +218,13 @@ function M.operator()
   end
 
   local last_row, last_col
+  -- 只有同一次 operator() 里的第二笔及之后才 undojoin；第一笔永远开启新的 undo 步。
+  local joined = false
   for _, hit in ipairs(hits) do
-    local s = apply_hit(bufnr, hit, p.dir, p.count, step_mod)
+    local s = apply_hit(bufnr, hit, p.dir, p.count, step_mod, joined)
     if s then
       last_row, last_col = hit.row, s
+      joined = true
     end
   end
   M._pending = nil
@@ -279,7 +283,10 @@ function M.visual(dir)
     hit = nil
   end
   if not hit then
-    vim.notify("shader-peek: 选区里没有可调的浮点常量", vim.log.levels.WARN)
+    -- 选区里没有可调浮点：交回原生 <C-a>/<C-x>，保全整数、hex 等行为。
+    local n = vim.v.count1
+    local keys = (n > 1 and tostring(n) or "") .. termcodes(dir > 0 and "<C-a>" or "<C-x>")
+    vim.api.nvim_feedkeys(termcodes("<Esc>gv") .. keys, "n", false)
     return
   end
 

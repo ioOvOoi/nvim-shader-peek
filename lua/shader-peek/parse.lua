@@ -170,8 +170,37 @@ local function node_component(node, bufnr)
     text = vim.treesitter.get_node_text(node, bufnr),
     row = sr,
     col_start = sc,
+    end_row = er,
     col_end = ec,
   }
+end
+
+---剥掉续行反斜杠，但保留换行，保证后续行号列号映射仍然成立。
+---@param text string
+---@return string
+local function strip_line_continuations(text)
+  return (text:gsub("\\\r?\n", "\n"))
+end
+
+---把一段字符串里的字节偏移映射回 buffer 的 0 索引行列。
+---返回 rows/cols，下标 1..#text 对应每个字节，下标 #text+1 对应末尾边界。
+---@param text string
+---@param base_row integer 第一行的 0 索引行号
+---@param base_col integer 第一行起始的 0 索引列号
+---@return integer[] rows, integer[] cols
+local function map_positions(text, base_row, base_col)
+  local rows, cols = {}, {}
+  local row, col = base_row, base_col
+  for i = 1, #text do
+    rows[i], cols[i] = row, col
+    if text:sub(i, i) == "\n" then
+      row, col = row + 1, 0
+    else
+      col = col + 1
+    end
+  end
+  rows[#text + 1], cols[#text + 1] = row, col
+  return rows, cols
 end
 
 local function all_in_01(vals)
@@ -231,48 +260,54 @@ local function collect_shader_lang(bufnr, root, query, start_row, stop_row, item
         local val_node = node:field("value")[1]
         if name_node and val_node then
           local vsr, vsc, ver, vec = val_node:range()
-          if vsr == ver then
-            local raw_arg = vim.treesitter.get_node_text(val_node, bufnr)
-            local lead = raw_arg:match("^(%s*)") or ""
-            local trimmed = vim.trim(raw_arg)
-            local res = eval.inspect_text(raw_arg)
-            if res.ok and (res.is_ctor or #trimmed > 0) then
-              local comps = nil
-              if res.components and #res.components > 0 then
-                comps = {}
-                for _, c in ipairs(res.components) do
-                  table.insert(comps, {
-                    text = c.text,
-                    row = vsr,
-                    col_start = vsc + c.col_offset_start,
-                    col_end = vsc + c.col_offset_end,
-                  })
-                end
+          -- 宏体自身也可能跨行（#define X (...) 用反斜杠续行），因此不能只处理单行
+          local arg_text = strip_line_continuations(vim.treesitter.get_node_text(val_node, bufnr))
+          local lead = arg_text:match("^(%s*)") or ""
+          local trimmed = vim.trim(arg_text)
+          local res = eval.inspect_text(arg_text)
+          if res.ok and (res.is_ctor or #trimmed > 0) then
+            local arg_rows, arg_cols = map_positions(arg_text, vsr, vsc)
+            local comps = nil
+            if res.components and #res.components > 0 then
+              comps = {}
+              for _, c in ipairs(res.components) do
+                local cstart = c.col_offset_start + 1
+                local cstop = c.col_offset_end + 1
+                table.insert(comps, {
+                  text = c.text,
+                  row = arg_rows[cstart] or vsr,
+                  col_start = arg_cols[cstart] or vsc,
+                  end_row = arg_rows[cstop] or ver,
+                  col_end = arg_cols[cstop] or vec,
+                })
               end
-              local value = res.value
-              local meta = {
-                origin = "#define " .. vim.treesitter.get_node_text(name_node, bufnr),
-                is_int = res.is_int,
-                components = comps,
-                text = trimmed,
-              }
-              if type(value) == "table" then
-                meta.width = #value
-                if (#value == 3 or #value == 4) and res.all_literals and all_in_01(value) then
-                  meta.is_color = true
-                  value = { value[1], value[2], value[3], value[4] or 1.0 }
-                end
-              end
-              table.insert(items, {
-                kind = "macro",
-                row = vsr,
-                col_start = vsc + #lead,
-                col_end = vsc + #lead + #trimmed,
-                value = value,
-                meta = meta,
-              })
-              claim(claimed, sr, sc, er, ec)
             end
+            local value = res.value
+            local meta = {
+              origin = "#define " .. vim.treesitter.get_node_text(name_node, bufnr),
+              is_int = res.is_int,
+              components = comps,
+              text = trimmed,
+            }
+            if type(value) == "table" then
+              meta.width = #value
+              if (#value == 3 or #value == 4) and res.all_literals and all_in_01(value) then
+                meta.is_color = true
+                value = { value[1], value[2], value[3], value[4] or 1.0 }
+              end
+            end
+            local start_idx = #lead + 1
+            local stop_idx = #lead + #trimmed + 1
+            table.insert(items, {
+              kind = "macro",
+              row = arg_rows[start_idx] or vsr,
+              col_start = arg_cols[start_idx] or vsc,
+              end_row = arg_rows[stop_idx] or ver,
+              col_end = arg_cols[stop_idx] or vec,
+              value = value,
+              meta = meta,
+            })
+            claim(claimed, sr, sc, er, ec)
           end
         end
       elseif cname == "call" then
@@ -302,6 +337,7 @@ local function collect_shader_lang(bufnr, root, query, start_row, stop_row, item
                   kind = "range",
                   row = sr,
                   col_start = sc,
+                  end_row = er,
                   col_end = ec,
                   value = full.ok and full.value or nil,
                   meta = {
@@ -341,6 +377,7 @@ local function collect_shader_lang(bufnr, root, query, start_row, stop_row, item
                   kind = "color",
                   row = sr,
                   col_start = sc,
+                  end_row = er,
                   col_end = ec,
                   value = { vals[1], vals[2], vals[3], vals[4] or 1.0 },
                   meta = {
@@ -379,6 +416,7 @@ local function collect_shader_lang(bufnr, root, query, start_row, stop_row, item
                 kind = "expr",
                 row = sr,
                 col_start = sc,
+                end_row = er,
                 col_end = ec,
                 value = res.value,
                 meta = meta,
@@ -401,6 +439,7 @@ local function collect_shader_lang(bufnr, root, query, start_row, stop_row, item
             kind = "expr",
             row = sr,
             col_start = sc,
+            end_row = er,
             col_end = ec,
             value = res.value,
             meta = meta,
@@ -417,6 +456,7 @@ local function collect_shader_lang(bufnr, root, query, start_row, stop_row, item
               kind = "scalar",
               row = sr,
               col_start = sc,
+              end_row = er,
               col_end = ec,
               value = res.value,
               meta = {
@@ -426,6 +466,7 @@ local function collect_shader_lang(bufnr, root, query, start_row, stop_row, item
                     text = txt,
                     row = sr,
                     col_start = sc,
+                    end_row = er,
                     col_end = ec,
                   },
                 },
@@ -528,6 +569,7 @@ local function collect_shaderlab(bufnr, root, query, start_row, stop_row, items)
                 kind = "property",
                 row = dsr,
                 col_start = dsc,
+                end_row = der,
                 col_end = dec,
                 value = rgba,
                 meta = {
@@ -546,6 +588,7 @@ local function collect_shaderlab(bufnr, root, query, start_row, stop_row, items)
                 kind = "property",
                 row = dsr,
                 col_start = dsc,
+                end_row = der,
                 col_end = dec,
                 value = r.value,
                 meta = {
@@ -558,6 +601,7 @@ local function collect_shaderlab(bufnr, root, query, start_row, stop_row, items)
                       text = def_text,
                       row = dsr,
                       col_start = dsc,
+                      end_row = der,
                       col_end = dec,
                     },
                   },
@@ -572,6 +616,13 @@ local function collect_shaderlab(bufnr, root, query, start_row, stop_row, items)
   end
 end
 
+---扫描 buffer 里可调站点。
+---
+---每个 Item 的行列契约（全部 0 索引）：
+---  row / col_start  站点起始（首行）
+---  end_row / col_end 站点结束（末行结束列）；跨行站点 end_row > row，
+---                    此时 col_end 可能小于 col_start，属正常，不要当倒挂处理。
+---  meta.components[i] 自带 row / col_start / end_row / col_end。
 ---@param bufnr integer
 ---@param first_row integer|nil  -- 1-indexed 视觉行；nil = 全文件
 ---@param last_row integer|nil
@@ -624,13 +675,14 @@ function M.scan(bufnr, first_row, last_row)
     end
   end
 
-  -- 若调用方指定了精确 1-indexed 行区间，只保留落在该区间内的站点
+  -- 若调用方指定了 1-indexed 行区间，保留与该区间有交集的站点（含跨行站点）
   if first_row or last_row then
     local min_row = first_row and math.max(0, first_row - 1) or 0
-    local max_row = last_row and math.max(0, last_row - 1) or math.huge
+    local max_row = last_row and math.max(0, last_row - 1) or (line_count - 1)
     local filtered = {}
     for _, item in ipairs(items) do
-      if item.row >= min_row and item.row <= max_row then
+      local item_end = item.end_row or item.row
+      if item_end >= min_row and item.row <= max_row then
         table.insert(filtered, item)
       end
     end

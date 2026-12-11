@@ -20,11 +20,17 @@ local BAR_COLORS = {
 local hl_ready = false
 local quant_cache = {}
 
-function M.setup_hl()
-  if hl_ready then
+---建/重建全部 ShaderPeek 高亮组。
+---@param force boolean|nil true 时忽略已建状态，重建组并清空量化缓存（ColorScheme 后必须走这里）。
+function M.setup_hl(force)
+  if hl_ready and not force then
     return
   end
   hl_ready = true
+  if force then
+    -- `:hi clear` 会抹掉所有动态生成的量化组；缓存里的名字指向空组，必须一起清。
+    quant_cache = {}
+  end
   local set = function(name, val)
     vim.api.nvim_set_hl(0, name, val)
   end
@@ -104,6 +110,27 @@ local function rgb_hex(rgb)
     math.floor(math.min(1, math.max(0, rgb[2])) * 255 + 0.5),
     math.floor(math.min(1, math.max(0, rgb[3])) * 255 + 0.5)
   )
+end
+
+---按颜色数组取 rgb：只接受长度 ≥3 的全数值数组，其余返回 nil。
+---@param value any
+---@return number[]|nil
+local function color_rgb(value)
+  if type(value) ~= "table" then
+    return nil
+  end
+  local n = #value
+  if n < 3 then
+    return nil
+  end
+  local rgb = {}
+  for i = 1, n do
+    if type(value[i]) ~= "number" then
+      return nil
+    end
+    rgb[i] = value[i]
+  end
+  return rgb
 end
 
 ---色块：space * width + 背景色。
@@ -198,14 +225,17 @@ local function is_color_target(item, cfg)
   local kind = item.kind
   local meta = item.meta or {}
   -- 保留 Unity Color 属性，避免默认模式丢失材质面板色块。
-  local is_default = kind == "color" or (kind == "property" and meta.property_type == "Color")
+  -- 宏里的颜色数组始终算颜色：否则 default 的 constructors 范围会把它漏给 eval 兜底。
+  local is_macro_color = kind == "macro" and color_rgb(item.value) ~= nil
+  local is_default = kind == "color"
+    or (kind == "property" and meta.property_type == "Color")
+    or is_macro_color
   if (cfg.color_scope or "constructors") ~= "all" then
     return is_default
   end
   return is_default
     or (kind == "property" and meta.property_type == "Vector")
-    or (kind == "macro" and meta.is_color == true)
-    or (type(item.value) == "table" and (#item.value == 3 or #item.value == 4))
+    or color_rgb(item.value) ~= nil
 end
 
 ---@param item ShaderPeek.Item
@@ -232,8 +262,8 @@ local function collect_item_decor(item, cfg)
   local inlines = {}
   local eols = {}
 
-  if feats.swatch and type(item.value) == "table" and is_color_target(item, cfg) then
-    local rgb = item.value
+  local rgb = color_rgb(item.value)
+  if feats.swatch and rgb and is_color_target(item, cfg) then
     local width = math.max(1, cfg.swatch_width or 2)
     inlines[#inlines + 1] = { col = item.col_start, chunks = swatch_chunks(rgb, width) }
 
@@ -294,22 +324,39 @@ local function collect_item_decor(item, cfg)
             group = "ShaderPeekResult",
           }
         end
-      elseif type(item.value) == "table" then
+      elseif type(item.value) == "table" and #item.value > 0 then
+        local nums = {}
+        local all_numbers = true
+        for _, c in ipairs(item.value) do
+          if type(c) ~= "number" then
+            all_numbers = false
+            break
+          end
+          nums[#nums + 1] = fmt_num(c, precision)
+        end
+        if all_numbers then
+          eols[#eols + 1] = {
+            kind = "eval",
+            text = "(" .. table.concat(nums, ", ") .. ")",
+            group = "ShaderPeekResult",
+          }
+        end
+      end
+    elseif kind == "macro" and item.value ~= nil and type(meta.origin) == "string" then
+      -- virt_text 只接受 number/string；表格型 value 交给颜色注解，绝不 tostring 出内存地址。
+      local shown = nil
+      if type(item.value) == "number" then
+        shown = fmt_num(item.value, precision)
+      elseif type(item.value) == "string" then
+        shown = item.value
+      end
+      if shown then
         eols[#eols + 1] = {
           kind = "eval",
-          text = "(" .. table.concat(vim.tbl_map(function(c)
-            return fmt_num(c, precision)
-          end, item.value), ", ") .. ")",
-          group = "ShaderPeekResult",
+          text = meta.origin .. " ≈" .. shown,
+          group = "ShaderPeekHint",
         }
       end
-    elseif kind == "macro" and item.value ~= nil and meta.origin then
-      local shown = type(item.value) == "number" and fmt_num(item.value, precision) or tostring(item.value)
-      eols[#eols + 1] = {
-        kind = "eval",
-        text = meta.origin .. " ≈" .. shown,
-        group = "ShaderPeekHint",
-      }
     end
   end
 

@@ -5,6 +5,27 @@ local M = {}
 M._state = nil
 
 ---从站点构造可编辑的分量列表。
+---在源 buffer 上下文中执行 undojoin。浮窗打开后当前 buffer 是 fbuf，
+---直接 `:undojoin` 只会作用在 fbuf 上，钻不进真正被写的 src_buf。
+---@param bufnr integer
+---@return boolean
+local function join_undo(bufnr)
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    return false
+  end
+  return vim.api.nvim_buf_call(bufnr, function()
+    return pcall(vim.cmd, "undojoin")
+  end)
+end
+
+---撤销一次（在源 buffer 上下文中）。
+---@param bufnr integer
+local function undo_once(bufnr)
+  vim.api.nvim_buf_call(bufnr, function()
+    pcall(vim.cmd, "silent undo")
+  end)
+end
+
 ---@param bufnr integer
 ---@param item ShaderPeek.Item
 ---@return table[] comps
@@ -150,10 +171,11 @@ local function nudge(delta_mul)
 
   local diff = #repl - #c.text
   if st.joined then
-    pcall(vim.cmd, "undojoin")
+    join_undo(st.src_buf)
   end
   vim.api.nvim_buf_set_text(st.src_buf, c.row, c.col_start, c.row, c.col_end, { repl })
   st.joined = true
+  st.writes = (st.writes or 0) + 1
   c.col_end = c.col_start + #repl
   c.text = repl
 
@@ -180,11 +202,26 @@ local function cancel()
   end
   local src = st.src_buf
   local joined = st.joined
+  local snapshot = st.snapshot
+  local undo_seq = st.undo_seq
+  local writes = st.writes or 0
   close_win()
   if joined and vim.api.nvim_buf_is_valid(src) then
-    vim.api.nvim_buf_call(src, function()
-      pcall(vim.cmd, "silent undo")
-    end)
+    undo_once(src)
+    -- 正常路径下整段会话只有一条 undo 条目，一次就回到打开前。
+    -- 若 undojoin 在某次写入上失败，每次调节会各成一条，继续退到打开前的序号。
+    local guard = writes + 1
+    while guard > 0 do
+      if snapshot and vim.deep_equal(vim.api.nvim_buf_get_lines(src, 0, -1, false), snapshot) then
+        break
+      end
+      local seq_cur = vim.fn.undotree(src).seq_cur or 0
+      if seq_cur <= (undo_seq or 0) then
+        break
+      end
+      undo_once(src)
+      guard = guard - 1
+    end
     require("shader-peek").render_now(src, "full")
   end
 end
@@ -241,6 +278,10 @@ function M.open()
     buf = fbuf,
     win = win,
     joined = false,
+    writes = 0,
+    -- 打开前快照与 undo 序号：取消时就退到这里，保证字节级一致。
+    snapshot = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false),
+    undo_seq = vim.fn.undotree(bufnr).seq_cur or 0,
   }
   render_float()
 
