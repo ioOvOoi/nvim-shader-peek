@@ -27,7 +27,7 @@ _OutlineWidth ("Outline Width", Range(0, 1)) = 0.03▁▁▁▁▁▁▁▁  [0,
 | 结构常量保护 | `1.0 - x`、`* -1` 等方向常量禁止 `<C-a>`/`<C-x>` 误改，提供 `<leader>sf` 极性翻转 |
 | 曲线与调色板 | 展开行（`<leader>s<CR>`）显示 4 行 braille 传递曲线、sparkline、量化阶梯带、60 格 cosine palette 色带、调色板数组索引 |
 | 频率与区间端点 | `uv*8.0` / `_Time*2.0` 换算空间/时间频率；`smoothstep` 展开显示端点范围 |
-| 一致性与重构 | 同值出现次数 `×N` + `]s`/`[s` 跳转、`gd` 跳宏/常量定义、提取常量、保存前 diff、会话台账与 `#include` 影响 |
+| 一致性与重构 | 同值出现次数 `×N` + `]s`/`[s` 跳转、`<leader>sd` 跳宏/常量定义、提取常量、保存前 diff、会话台账与 `#include` 影响 |
 | 键盘步进与锁分量 | `<C-a>` / `<C-x>` 按小数位推步长；`<leader>s1..4` 锁定向量第 N 分量；整数与 hex 交回原生 |
 | 可重放 | `.` 重复上一次调节，`3<C-a>` 走三步，Visual 多行一次改完且只算一步 undo |
 | 分量浮窗 | `<leader>ss` 打开，`h`/`l` 调、`H`/`L` 十倍、`j`/`k` 换分量、`<CR>` 提交、`q` 撤销 |
@@ -83,7 +83,7 @@ require("shader-peek").setup({
     flip_polarity = "<leader>sf",
     next_same = "]s",
     prev_same = "[s",
-    goto_def = "gd",
+    goto_def = "<leader>sd",
     lock_comp_prefix = "<leader>s", -- <leader>s1..4 锁定第 N 分量
   },
   limits = { max_lines = 20000, max_marks = 2000 },
@@ -123,7 +123,7 @@ scale = "log"
 | `<leader>s1`..`4` | 锁定当前行向量第 1..4 分量供 `<C-a>`/`<C-x>` 调节 |
 | `<leader>sf` | 翻转结构常量极性（`1.0 - x` ↔ `x`、`* -1` ↔ `* 1`） |
 | `]s` / `[s` | 跳到下一个/上一个同值站点 |
-| `gd` | 跳转到引用的 `#define` / `static const` 定义 |
+| `<leader>sd` | 跳转到引用的 `#define` / `static const` 定义 |
 
 `<C-a>` 只对「参数型」站点生效：属性默认值、`#define` 的值、初始化式里的字面量。裸的表达式常量不调。
 

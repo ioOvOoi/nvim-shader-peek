@@ -31,6 +31,7 @@ end
 
 describe("shader-peek M2+M3 UI", function()
   local mock_items
+  local mock_same_map
   local ledger_records
   local ledger_cleared
   local refactor_calls
@@ -78,7 +79,7 @@ describe("shader-peek M2+M3 UI", function()
           flip_polarity = "<leader>sf",
           next_same = "]s",
           prev_same = "[s",
-          goto_def = "gd",
+          goto_def = "<leader>sd",
           lock_comp_prefix = "<leader>s",
         },
         limits = { max_lines = 20000, max_marks = 2000 },
@@ -225,6 +226,9 @@ describe("shader-peek M2+M3 UI", function()
         end,
         extract_const = function(bufnr)
           refactor_calls[#refactor_calls + 1] = { fn = "extract_const", bufnr = bufnr }
+        end,
+        count_same_map = function()
+          return mock_same_map or {}
         end,
       }
     end
@@ -561,5 +565,124 @@ describe("shader-peek M2+M3 UI", function()
     vim.api.nvim_buf_delete(buf, { force = true })
     assert.is_nil(sp._expanded[buf])
     eq(buf, ledger_cleared[1])
+  end)
+
+  it("P1-1: structural expr skips folded value in eol and shows polarity hint on expand", function()
+    local buf = new_buf({ "float inv = 1.0 - x;" }, "hlsl")
+    mock_items = {
+      {
+        kind = "expr",
+        row = 0,
+        col_start = 12,
+        col_end = 15,
+        value = 1.0,
+        meta = { structural = true, polarity_kind = "one_minus", text = "1.0" },
+      },
+    }
+    local sp = require("shader-peek")
+    sp.render_now(buf, "full")
+    local marks = vim.api.nvim_buf_get_extmarks(buf, sp.ns(), 0, -1, { details = true })
+    for _, m in ipairs(marks) do
+      if m[4].virt_text_pos == "eol" then
+        assert.is_nil(m[4].virt_text[1][1]:find("≈1", 1, true))
+      end
+    end
+
+    sp.toggle_expand(buf, 0)
+    local exp_marks = vim.api.nvim_buf_get_extmarks(buf, sp.ns(), 0, -1, { details = true })
+    local has_hint = false
+    for _, m in ipairs(exp_marks) do
+      if m[4].virt_lines then
+        for _, vl in ipairs(m[4].virt_lines) do
+          if vl[1] and vl[1][1]:find("翻转极性", 1, true) then
+            has_hint = true
+          end
+        end
+      end
+    end
+    assert.is_true(has_hint)
+  end)
+
+  it("P1-2: decor.render populates meta.same_count from count_same_map for scalar items", function()
+    local buf = new_buf({
+      "float a = 0.25;",
+      "float b = 0.25;",
+    }, "hlsl")
+    mock_same_map = {
+      ["0.25"] = {
+        { kind = "scalar", row = 0, col_start = 10, col_end = 14, value = 0.25 },
+        { kind = "scalar", row = 1, col_start = 10, col_end = 14, value = 0.25 },
+      },
+    }
+    mock_items = {
+      { kind = "scalar", row = 0, col_start = 10, col_end = 14, value = 0.25, meta = { text = "0.25" } },
+      { kind = "scalar", row = 1, col_start = 10, col_end = 14, value = 0.25, meta = { text = "0.25" } },
+    }
+    local sp = require("shader-peek")
+    sp.render_now(buf, "full")
+    local marks = vim.api.nvim_buf_get_extmarks(buf, sp.ns(), 0, -1, { details = true })
+    local eol_count = 0
+    for _, m in ipairs(marks) do
+      if m[4].virt_text_pos == "eol" then
+        eol_count = eol_count + 1
+        assert.is_truthy(m[4].virt_text[1][1]:find("×2", 1, true))
+      end
+    end
+    eq(2, eol_count)
+    mock_same_map = nil
+  end)
+
+  it("P3: disabling feats.curve via ShaderPeekToggle suppresses curve, palette, and quantize", function()
+    local buf = new_buf({
+      "float y = pow(x, 2.2);",
+      "float3 pal = cosine_palette(t);",
+      "float q = floor(x * 16.0) / 16.0;",
+    }, "hlsl")
+    mock_items = {
+      {
+        kind = "curve",
+        row = 0,
+        col_start = 10,
+        col_end = 21,
+        value = {},
+        meta = { curve_fn = function(x) return x ^ 2.2 end, curve_domain = { min = 0, max = 1 } },
+      },
+      {
+        kind = "palette",
+        row = 1,
+        col_start = 13,
+        col_end = 30,
+        value = {},
+        meta = { palette_params = { a = { 0.5, 0.5, 0.5 }, b = { 0.5, 0.5, 0.5 }, c = { 1, 1, 1 }, d = { 0, 0.33, 0.67 } } },
+      },
+      {
+        kind = "quantize",
+        row = 2,
+        col_start = 10,
+        col_end = 32,
+        value = 16,
+        meta = { quant_levels = 16 },
+      },
+    }
+    local sp = require("shader-peek")
+    sp.attach(buf, true)
+    sp.toggle_expand(buf, 0)
+    sp.toggle_expand(buf, 1)
+    sp.toggle_expand(buf, 2)
+    vim.cmd("ShaderPeekToggle curve")
+    assert.is_false(sp.config.features.curve)
+    local marks = vim.api.nvim_buf_get_extmarks(buf, sp.ns(), 0, -1, { details = true })
+    eq(0, #marks)
+  end)
+
+  it("P1-4: goto_def defaults to <leader>sd and does not bind gd", function()
+    local buf = new_buf({ "float x = CONST_A;" }, "hlsl")
+    local sp = require("shader-peek")
+    eq("<leader>sd", sp.config.keymaps.goto_def)
+    sp.attach(buf, true)
+    local map_sd = vim.fn.maparg("<leader>sd", "n", false, true)
+    assert.is_truthy(map_sd.callback)
+    local map_gd = vim.fn.maparg("gd", "n", false, true)
+    eq({}, map_gd)
   end)
 end)

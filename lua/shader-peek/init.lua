@@ -26,7 +26,7 @@ local FALLBACK_DEFAULTS = {
     flip_polarity = "<leader>sf",
     next_same = "]s",
     prev_same = "[s",
-    goto_def = "gd",
+    goto_def = "<leader>sd",
     lock_comp_prefix = "<leader>s",
   },
   limits = { max_lines = 20000, max_marks = 2000 },

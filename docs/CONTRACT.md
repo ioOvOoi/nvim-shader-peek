@@ -96,7 +96,7 @@ keymaps = {
   flip_polarity = "<leader>sf",   -- F16 极性翻转
   next_same = "]s",               -- F25 跳到下一个同值站点
   prev_same = "[s",               -- F25 跳到上一个同值站点
-  goto_def = "gd",                -- F15 跳到宏/常量定义
+  goto_def = "<leader>sd",         -- F15 跳到宏/常量定义
   lock_comp_prefix = "<leader>s", -- <leader>s1..4 锁分量
 },
 ```
@@ -164,4 +164,4 @@ keymaps = {
   - 每次成功写回源码时调用 `ledger.record(...)`（`pcall` 可选依赖）。
 - `init.lua` & `plugin/shader-peek.lua`：
   - 注册命令：`:ShaderPeekToggle`, `:ShaderPeekHealth`, `:ShaderPeekDiff`, `:ShaderPeekLedger`, `:ShaderPeekInclude`, `:ShaderPeekExtract`。
-  - 按 `config.features` 和 `config.keymaps` 在 `rebind(bufnr)` 中正确 bind/unbind 新增键位（`<leader>s<CR>`, `<leader>sf`, `]s`/`[s`, `gd`, `<leader>s1..4`），不污染非 shader buffer。
+  - 按 `config.features` 和 `config.keymaps` 在 `rebind(bufnr)` 中正确 bind/unbind 新增键位（`<leader>s<CR>`, `<leader>sf`, `]s`/`[s`, `<leader>sd`, `<leader>s1..4`），不污染非 shader buffer。

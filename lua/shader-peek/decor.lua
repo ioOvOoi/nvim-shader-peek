@@ -517,7 +517,7 @@ local function collect_item_decor(item, cfg)
     -- `expr` 是纯表达式，`range` 是 smoothstep/clamp 这类区间调用：
     -- 两者都能折成一个数值。默认 bar_scope 不给 range 挂条，但结果仍要显示，
     -- 否则 smoothstep(0.2, 0.8, 0.5) 在默认配置下什么都看不到。
-    if kind == "expr" or kind == "range" then
+    if (kind == "expr" or kind == "range") and not meta.structural then
       if type(item.value) == "number" then
         if meta.is_int then
           eols[#eols + 1] = {
@@ -593,7 +593,7 @@ local function collect_item_decor(item, cfg)
   end
 
   -- F20 量化阶梯带
-  if (kind == "quantize" or type(meta.quant_levels) == "number") and feats.curve ~= false then
+  if (kind == "quantize" or type(meta.quant_levels) == "number") and feats.curve then
     local levels = meta.quant_levels or tonumber(item.value) or 8
     eols[#eols + 1] = {
       kind = "quantize",
@@ -667,7 +667,7 @@ local function collect_item_decor(item, cfg)
   if type(meta.known_const) == "string" and meta.known_const ~= "" then
     suffixes[#suffixes + 1] = "⟵ " .. meta.known_const
   end
-  if type(meta.same_count) == "number" and meta.same_count > 1 then
+  if feats.refactor and type(meta.same_count) == "number" and meta.same_count > 1 then
     suffixes[#suffixes + 1] = "×" .. meta.same_count
   end
   if #suffixes > 0 then
@@ -724,7 +724,7 @@ local function collect_expanded_lines(item, cfg)
   end
 
   -- F20 量化阶梯带
-  if feats.curve ~= false and (kind == "quantize" or type(meta.quant_levels) == "number") then
+  if feats.curve and (kind == "quantize" or type(meta.quant_levels) == "number") then
     local levels = meta.quant_levels or tonumber(item.value) or 8
     vlines[#vlines + 1] = { { "  " .. format_quantize(levels, 16, curve), "ShaderPeekCurve" } }
   end
@@ -806,7 +806,10 @@ local function collect_expanded_lines(item, cfg)
       vlines[#vlines + 1] = { { "  频率: " .. ftext, "ShaderPeekDetail" } }
     end
   end
-  if type(meta.same_count) == "number" and meta.same_count > 1 then
+  if meta.structural == true then
+    vlines[#vlines + 1] = { { "  结构/方向常量：用 <leader>sf 翻转极性", "ShaderPeekWarn" } }
+  end
+  if feats.refactor and type(meta.same_count) == "number" and meta.same_count > 1 then
     vlines[#vlines + 1] = { { ("  同值出现: ×%d"):format(meta.same_count), "ShaderPeekHint" } }
   end
 
@@ -866,6 +869,21 @@ function M.render(bufnr, first, last)
     return 0
   end
 
+  local same_counts = {}
+  if cfg.features and cfg.features.refactor then
+    local refactor = sp.require_opt("shader-peek.refactor")
+    if refactor and type(refactor.count_same_map) == "function" then
+      local ok_same, map = pcall(refactor.count_same_map, bufnr)
+      if ok_same and type(map) == "table" then
+        for text, sites in pairs(map) do
+          if type(sites) == "table" and #sites > 1 then
+            same_counts[text] = #sites
+          end
+        end
+      end
+    end
+  end
+
   local expanded_rows = (sp._expanded and sp._expanded[bufnr]) or {}
   local max_marks = (cfg.limits and cfg.limits.max_marks) or 2000
   local row_buckets = {}
@@ -873,6 +891,12 @@ function M.render(bufnr, first, last)
   for _, item in ipairs(items) do
     local row = item.row
     if not (first and last and (row < first or row > last)) then
+      if cfg.features and cfg.features.refactor and type(item.meta) == "table" and item.meta.same_count == nil then
+        local cnt = type(item.meta.text) == "string" and same_counts[item.meta.text] or nil
+        if cnt and cnt > 1 then
+          item.meta.same_count = cnt
+        end
+      end
       local ok_item, inlines, eols = pcall(collect_item_decor, item, cfg)
       local vlines = {}
       if expanded_rows[row] then
