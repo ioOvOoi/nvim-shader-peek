@@ -19,6 +19,7 @@ local BAR_COLORS = {
 
 local hl_ready = false
 local quant_cache = {}
+local fg_bg_cache = {}
 
 ---建/重建全部 ShaderPeek 高亮组。
 ---@param force boolean|nil true 时忽略已建状态，重建组并清空量化缓存（ColorScheme 后必须走这里）。
@@ -30,6 +31,7 @@ function M.setup_hl(force)
   if force then
     -- `:hi clear` 会抹掉所有动态生成的量化组；缓存里的名字指向空组，必须一起清。
     quant_cache = {}
+    fg_bg_cache = {}
   end
   local set = function(name, val)
     vim.api.nvim_set_hl(0, name, val)
@@ -39,10 +41,35 @@ function M.setup_hl(force)
   set("ShaderPeekHint", { fg = "#5c6370", italic = true })
   set("ShaderPeekRangeMid", { fg = "#c678dd" })
   set("ShaderPeekHdr", { fg = "#e5c07b" })
+  set("ShaderPeekWarn", { fg = "#e5c07b", bold = true })
+  set("ShaderPeekCurve", { fg = "#61afef" })
+  set("ShaderPeekDetail", { fg = "#98c379", italic = true })
   for i, color in ipairs(BAR_COLORS) do
     set("ShaderPeekBar" .. i, { fg = color })
   end
   set("ShaderPeekFloatActive", { bold = true, underline = true })
+end
+
+---把 fg + bg hex 量化成 5 bit/通道后缓存一个高亮组名（用于 F2 半格块 ▀）。
+---@param fg_hex string "#rrggbb"
+---@param bg_hex string "#rrggbb"
+---@return string
+local function fg_bg_group(fg_hex, bg_hex)
+  local r = tonumber(fg_hex:sub(2, 3), 16) or 0
+  local g = tonumber(fg_hex:sub(4, 5), 16) or 0
+  local b = tonumber(fg_hex:sub(6, 7), 16) or 0
+  local qr, qg, qb = math.floor(r / 8), math.floor(g / 8), math.floor(b / 8)
+  local key = ("%d_%d_%d_%s"):format(qr, qg, qb, bg_hex:sub(2))
+  local name = fg_bg_cache[key]
+  if not name then
+    name = "ShaderPeekFgBg_" .. key
+    vim.api.nvim_set_hl(0, name, {
+      fg = ("#%02x%02x%02x"):format(qr * 8, qg * 8, qb * 8),
+      bg = bg_hex,
+    })
+    fg_bg_cache[key] = name
+  end
+  return name
 end
 
 ---把 hex 量化成 5 bit/通道后缓存一个高亮组名（color.lua 缺席时的兜底）。
@@ -133,14 +160,11 @@ local function color_rgb(value)
   return rgb
 end
 
----色块：space * width + 背景色。
----对超 1 的 HDR 值先做 Reinhard 压缩，并在非 srgb 模式下应用 linear_to_srgb，
----使终端画出的色块与真实颜色一致，而不是直接截断亮度或跳过色彩空间转换。
----@param rgb number[] 0..1 或 HDR
----@param width integer
+---计算压缩编码后的 hex（Reinhard HDR 压缩 + 非 srgb 下 linear_to_srgb）。
+---@param rgb number[]
 ---@param color_space string|nil "auto" | "linear" | "srgb"
----@return table chunks
-local function swatch_chunks(rgb, width, color_space)
+---@return string hex
+local function encoded_hex(rgb, color_space)
   local r = math.max(0, rgb[1] or 0)
   local g = math.max(0, rgb[2] or 0)
   local b = math.max(0, rgb[3] or 0)
@@ -154,8 +178,33 @@ local function swatch_chunks(rgb, width, color_space)
     g = linear_to_srgb(g)
     b = linear_to_srgb(b)
   end
-  local hex = rgb_hex({ r, g, b })
+  return rgb_hex({ r, g, b })
+end
+
+---色块：space * width + 背景色。
+---对超 1 的 HDR 值先做 Reinhard 压缩，并在非 srgb 模式下应用 linear_to_srgb，
+---使终端画出的色块与真实颜色一致，而不是直接截断亮度或跳过色彩空间转换。
+---@param rgb number[] 0..1 或 HDR
+---@param width integer
+---@param color_space string|nil "auto" | "linear" | "srgb"
+---@return table chunks
+local function swatch_chunks(rgb, width, color_space)
+  local hex = encoded_hex(rgb, color_space)
   return { { (" "):rep(width), bg_group(hex) } }
+end
+
+---F2 RGBA 双色块：alpha < 1 且非 ambiwidth=double 时用 ▀（fg=rgb, bg=#808080）。
+---@param rgb number[]
+---@param width integer
+---@param color_space string|nil
+---@return table chunks
+local function rgba_swatch_chunks(rgb, width, color_space)
+  local alpha = rgb[4]
+  if type(alpha) == "number" and alpha < 1 and vim.o.ambiwidth ~= "double" then
+    local hex = encoded_hex(rgb, color_space)
+    return { { ("▀"):rep(width), fg_bg_group(hex, "#808080") } }
+  end
+  return swatch_chunks(rgb, width, color_space)
 end
 
 ---@param v number
@@ -216,10 +265,15 @@ local EOL_PRIORITY = {
   eval = 1,
   range = 2,
   color = 3,
+  vector = 4,
+  freq = 4,
+  quantize = 4,
+  array = 4,
+  scalar = 5,
 }
 
 ---集中裁决单行 eol 候选：数值越小优先级越高，同优先级保留首个候选。
----@param candidates { kind: "eval"|"range"|"color", text: string, group: string }[]
+---@param candidates { kind: string, text: string, group: string }[]
 ---@return { kind: string, text: string, group: string }|nil
 local function select_eol(candidates)
   local best = nil
@@ -232,6 +286,122 @@ local function select_eol(candidates)
     end
   end
   return best
+end
+
+---@param item ShaderPeek.Item
+---@param semantics table|nil
+---@return string|nil text
+---@return boolean|nil normalized
+local function format_vector_info(item, semantics)
+  local meta = item.meta or {}
+  if semantics and type(semantics.vector_info) == "function" and type(item.value) == "table" then
+    local ok, info = pcall(semantics.vector_info, item.value)
+    if ok and type(info) == "table" and type(info.text) == "string" then
+      return info.text, info.normalized
+    end
+  end
+  local len = meta.vector_len
+  if type(len) ~= "number" and type(item.value) == "table" then
+    local sum = 0
+    for _, v in ipairs(item.value) do
+      if type(v) == "number" then
+        sum = sum + v * v
+      end
+    end
+    len = math.sqrt(sum)
+  end
+  if type(len) ~= "number" then
+    return nil, nil
+  end
+  local norm = meta.normalized
+  if norm == nil then
+    norm = math.abs(len - 1) < 1e-3
+  end
+  local text = norm and ("len %.3f ✓"):format(len) or ("len %.3f ⚠ 未归一化"):format(len)
+  return text, norm
+end
+
+---@param val number
+---@param width integer
+---@param semantics table|nil
+---@return { bar: string, text: string, level: integer }
+local function format_log_bar(val, width, semantics)
+  if semantics and type(semantics.log_bar) == "function" then
+    local ok, res = pcall(semantics.log_bar, val, width)
+    if ok and type(res) == "table" and type(res.bar) == "string" then
+      return res
+    end
+  end
+  local abs_v = math.abs(val)
+  local log10_v = abs_v > 0 and (math.log10 and math.log10(abs_v) or (math.log(abs_v) / math.log(10))) or 0
+  local level = abs_v > 0 and math.floor(log10_v + 1e-12) or 0
+  local t = math.max(0, math.min(1, (level + 2) / 6))
+  local lv = math.floor(t * 7 + 0.5) + 1
+  return {
+    bar = (BAR_CHARS[lv]):rep(width),
+    text = ("1e%d"):format(level),
+    level = level,
+  }
+end
+
+---@param item ShaderPeek.Item
+---@param semantics table|nil
+---@return string|nil
+local function format_freq_info(item, semantics)
+  local meta = item.meta or {}
+  local fi = meta.freq_info
+  if type(fi) == "table" then
+    if type(fi.text) == "string" and fi.text ~= "" then
+      return fi.text
+    end
+    if fi.mode == "time" then
+      return ("%.3f Hz"):format(fi.hz or 0)
+    elseif fi.mode == "spatial" then
+      return ("每 uv %s 周期 · 特征尺寸 %s"):format(
+        fmt_num(fi.cycles or 0, 2),
+        fmt_num(fi.feature_size or 0, 3)
+      )
+    end
+  end
+  if semantics and type(semantics.freq_info) == "function" and type(meta.origin) == "string" then
+    local ok, res = pcall(semantics.freq_info, meta.origin, tonumber(item.value) or 1, false)
+    if ok and type(res) == "table" and type(res.text) == "string" then
+      return res.text
+    end
+  end
+  return nil
+end
+
+---@param levels integer
+---@param width integer
+---@param curve table|nil
+---@return string
+local function format_quantize(levels, width, curve)
+  if curve and type(curve.quantize_band) == "function" then
+    local ok, s = pcall(curve.quantize_band, levels, width)
+    if ok and type(s) == "string" then
+      return s
+    end
+  end
+  local pairs_n = math.min(8, math.max(2, math.floor(levels / 2)))
+  return ("▐▌"):rep(pairs_n) .. (" %d 级 · 硬边"):format(levels)
+end
+
+---@param fn fun(x: number): number
+---@param min_x number
+---@param max_x number
+---@param steps integer
+---@return number[]
+local function sample_curve(fn, min_x, max_x, steps)
+  local vals = {}
+  local span = max_x - min_x
+  for i = 0, steps - 1 do
+    local t = steps > 1 and (i / (steps - 1)) or 0
+    local x = min_x + span * t
+    local ok, y = pcall(fn, x)
+    vals[#vals + 1] = (ok and type(y) == "number") and y or 0
+  end
+  return vals
 end
 
 ---@param item ShaderPeek.Item
@@ -269,8 +439,11 @@ end
 ---@param item ShaderPeek.Item
 ---@param cfg table
 ---@return { col: integer, chunks: table }[] inlines
----@return { kind: "eval"|"range"|"color", text: string, group: string }[] eols
+---@return { kind: string, text: string, group: string }[] eols
 local function collect_item_decor(item, cfg)
+  local sp = require("shader-peek")
+  local semantics = sp.require_opt("shader-peek.semantics")
+  local curve = sp.require_opt("shader-peek.curve")
   local feats = cfg.features
   local meta = item.meta or {}
   local precision = cfg.precision or 4
@@ -281,9 +454,9 @@ local function collect_item_decor(item, cfg)
   local rgb = color_rgb(item.value)
   if feats.swatch and rgb and is_color_target(item, cfg) then
     local width = math.max(1, cfg.swatch_width or 2)
-    inlines[#inlines + 1] = { col = item.col_start, chunks = swatch_chunks(rgb, width, cfg.color_space) }
+    inlines[#inlines + 1] = { col = item.col_start, chunks = rgba_swatch_chunks(rgb, width, cfg.color_space) }
 
-    -- 行尾：色彩空间双解（F3）+ HDR 标注（F4）
+    -- 行尾：色彩空间双解（F3）+ HDR 标注（F4）+ alpha 标注（F2）
     local hex_lin = rgb_hex(rgb)
     local srgb_rgb = { linear_to_srgb(rgb[1]), linear_to_srgb(rgb[2]), linear_to_srgb(rgb[3]) }
     local hex_srgb = rgb_hex(srgb_rgb)
@@ -296,6 +469,9 @@ local function collect_item_decor(item, cfg)
     else
       text = "L" .. hex_lin .. " · s" .. hex_srgb
     end
+    if type(rgb[4]) == "number" and rgb[4] < 1 then
+      text = text .. "  α" .. fmt_num(rgb[4], precision)
+    end
     if maxc > 1 then
       local tm = { rgb[1] / (1 + rgb[1]), rgb[2] / (1 + rgb[2]), rgb[3] / (1 + rgb[3]) }
       text = text .. "  HDR " .. fmt_num(maxc, 2) .. " → " .. rgb_hex(tm)
@@ -307,20 +483,33 @@ local function collect_item_decor(item, cfg)
     }
   end
 
-  if feats.bar and type(item.value) == "number" and is_bar_target(item, cfg) then
-    local min, max = item_range(item)
-    if min and max then
-      local level, t = bar_level(item.value, min, max)
-      local width = math.max(1, cfg.bar_width or 8)
+  if feats.bar and type(item.value) == "number" and (is_bar_target(item, cfg) or meta.scale == "log") then
+    local width = math.max(1, cfg.bar_width or 8)
+    if meta.scale == "log" then
+      local res = format_log_bar(item.value, width, semantics)
       inlines[#inlines + 1] = {
         col = item.col_start,
-        chunks = { { (BAR_CHARS[level]):rep(width), "ShaderPeekBar" .. level } },
+        chunks = { { res.bar, "ShaderPeekBar4" } },
       }
       eols[#eols + 1] = {
         kind = "range",
-        text = ("[%s, %s] %d%%"):format(fmt_num(min, 2), fmt_num(max, 2), math.floor(t * 100 + 0.5)),
+        text = res.text,
         group = "ShaderPeekHint",
       }
+    else
+      local min, max = item_range(item)
+      if min and max then
+        local level, t = bar_level(item.value, min, max)
+        inlines[#inlines + 1] = {
+          col = item.col_start,
+          chunks = { { (BAR_CHARS[level]):rep(width), "ShaderPeekBar" .. level } },
+        }
+        eols[#eols + 1] = {
+          kind = "range",
+          text = ("[%s, %s] %d%%"):format(fmt_num(min, 2), fmt_num(max, 2), math.floor(t * 100 + 0.5)),
+          group = "ShaderPeekHint",
+        }
+      end
     end
   end
 
@@ -379,7 +568,249 @@ local function collect_item_decor(item, cfg)
     end
   end
 
+  -- F8 向量模
+  if kind == "vector" or type(meta.vector_len) == "number" then
+    local vtext, norm = format_vector_info(item, semantics)
+    if vtext then
+      eols[#eols + 1] = {
+        kind = "vector",
+        text = vtext,
+        group = norm and "ShaderPeekResult" or "ShaderPeekWarn",
+      }
+    end
+  end
+
+  -- F23 频率换算
+  if kind == "freq" or type(meta.freq_info) == "table" then
+    local ftext = format_freq_info(item, semantics)
+    if ftext then
+      eols[#eols + 1] = {
+        kind = "freq",
+        text = ftext,
+        group = "ShaderPeekHint",
+      }
+    end
+  end
+
+  -- F20 量化阶梯带
+  if (kind == "quantize" or type(meta.quant_levels) == "number") and feats.curve ~= false then
+    local levels = meta.quant_levels or tonumber(item.value) or 8
+    eols[#eols + 1] = {
+      kind = "quantize",
+      text = format_quantize(levels, 16, curve),
+      group = "ShaderPeekCurve",
+    }
+  end
+
+  -- F21 / F22 调色板与颜色数组
+  if kind == "palette" or kind == "array" then
+    if type(meta.palette_colors) == "table" and #meta.palette_colors > 0 then
+      if meta.palette_params or #meta.palette_colors > 12 then
+        if feats.curve then
+          eols[#eols + 1] = {
+            kind = "array",
+            text = ("cosine palette (%d 色)"):format(#meta.palette_colors),
+            group = "ShaderPeekCurve",
+          }
+        end
+      else
+        if feats.swatch then
+          local chunks = {}
+          for _, c in ipairs(meta.palette_colors) do
+            if type(c) == "table" and #c >= 3 then
+              if #chunks > 0 then
+                chunks[#chunks + 1] = { " ", "Normal" }
+              end
+              chunks[#chunks + 1] = { "  ", bg_group(encoded_hex(c, cfg.color_space)) }
+            end
+          end
+          if #chunks > 0 then
+            inlines[#inlines + 1] = { col = item.col_start, chunks = chunks }
+          end
+        end
+        eols[#eols + 1] = {
+          kind = "array",
+          text = ("%d 色"):format(#meta.palette_colors),
+          group = "ShaderPeekHint",
+        }
+      end
+    elseif meta.palette_params and feats.curve then
+      eols[#eols + 1] = {
+        kind = "array",
+        text = "cosine palette",
+        group = "ShaderPeekCurve",
+      }
+    end
+  end
+
+  -- F18 / F19 传递曲线单行 sparkline 预览
+  if (kind == "curve" or type(meta.curve_fn) == "function") and feats.curve then
+    if type(meta.curve_fn) == "function" and curve and type(curve.sparkline) == "function" then
+      local dom = meta.curve_domain or { min = 0, max = 1 }
+      local vals = sample_curve(meta.curve_fn, dom.min or 0, dom.max or 1, 16)
+      local ok_s, spark = pcall(curve.sparkline, vals, 16)
+      if ok_s and type(spark) == "string" and spark ~= "" then
+        eols[#eols + 1] = {
+          kind = "eval",
+          text = spark,
+          group = "ShaderPeekCurve",
+        }
+      end
+    end
+  end
+
+  -- F13 / F14 / F25 语义后缀：合入当前最佳 eol 或作为兜底 scalar eol，保持每行最多 1 个 eol。
+  local suffixes = {}
+  if type(meta.unit_desc) == "string" and meta.unit_desc ~= "" then
+    suffixes[#suffixes + 1] = meta.unit_desc
+  end
+  if type(meta.known_const) == "string" and meta.known_const ~= "" then
+    suffixes[#suffixes + 1] = "⟵ " .. meta.known_const
+  end
+  if type(meta.same_count) == "number" and meta.same_count > 1 then
+    suffixes[#suffixes + 1] = "×" .. meta.same_count
+  end
+  if #suffixes > 0 then
+    local extra = table.concat(suffixes, " · ")
+    if #eols > 0 then
+      local top = select_eol(eols)
+      if top then
+        top.text = top.text .. " · " .. extra
+      end
+    else
+      eols[#eols + 1] = {
+        kind = "scalar",
+        text = extra,
+        group = "ShaderPeekHint",
+      }
+    end
+  end
+
   return inlines, eols
+end
+
+---收集展开态的 virt_lines（F13/F14/F17/F18/F19/F20/F21/F22/F23/F25）。
+---@param item ShaderPeek.Item
+---@param cfg table
+---@return table[] virt_lines
+local function collect_expanded_lines(item, cfg)
+  local sp = require("shader-peek")
+  local semantics = sp.require_opt("shader-peek.semantics")
+  local curve = sp.require_opt("shader-peek.curve")
+  local feats = cfg.features
+  local meta = item.meta or {}
+  local kind = item.kind
+  local vlines = {}
+
+  -- F18 传递曲线 4 行 braille 点阵 + F19 sparkline
+  if feats.curve and (kind == "curve" or type(meta.curve_fn) == "function") and type(meta.curve_fn) == "function" then
+    local dom = meta.curve_domain or { min = 0, max = 1 }
+    local dmin, dmax = dom.min or 0, dom.max or 1
+    if curve and type(curve.braille_plot) == "function" then
+      local ok, lines = pcall(curve.braille_plot, meta.curve_fn, dmin, dmax, 48, 4)
+      if ok and type(lines) == "table" then
+        for _, line in ipairs(lines) do
+          vlines[#vlines + 1] = { { "  " .. line, "ShaderPeekCurve" } }
+        end
+      end
+    end
+    if curve and type(curve.sparkline) == "function" then
+      local vals = sample_curve(meta.curve_fn, dmin, dmax, 16)
+      local ok_s, spark = pcall(curve.sparkline, vals, 16)
+      if ok_s and type(spark) == "string" and spark ~= "" then
+        vlines[#vlines + 1] = { { "  spark: " .. spark, "ShaderPeekCurve" } }
+      end
+    end
+  end
+
+  -- F20 量化阶梯带
+  if feats.curve ~= false and (kind == "quantize" or type(meta.quant_levels) == "number") then
+    local levels = meta.quant_levels or tonumber(item.value) or 8
+    vlines[#vlines + 1] = { { "  " .. format_quantize(levels, 16, curve), "ShaderPeekCurve" } }
+  end
+
+  -- F21 cosine palette 60 格连续色带
+  if feats.curve and (kind == "palette" or type(meta.palette_params) == "table") then
+    local colors = nil
+    if type(meta.palette_colors) == "table" and #meta.palette_colors >= 20 then
+      colors = meta.palette_colors
+    elseif type(meta.palette_params) == "table" and curve and type(curve.cosine_palette) == "function" then
+      local p = meta.palette_params
+      local ok, res = pcall(curve.cosine_palette, p.a, p.b, p.c, p.d, 60)
+      if ok and type(res) == "table" then
+        colors = res
+      end
+    end
+    if colors and #colors > 0 then
+      local chunks = { { "  ", "Normal" } }
+      for _, c in ipairs(colors) do
+        if type(c) == "table" and #c >= 3 then
+          chunks[#chunks + 1] = { " ", bg_group(rgb_hex(c)) }
+        end
+      end
+      vlines[#vlines + 1] = chunks
+    end
+  end
+
+  -- F22 调色板数组色块序列 + 0 1 2... 索引
+  if (kind == "array" or (kind == "palette" and not meta.palette_params))
+    and type(meta.palette_colors) == "table"
+    and #meta.palette_colors > 0
+    and #meta.palette_colors <= 12
+  then
+    local color_chunks = { { "  ", "Normal" } }
+    local idx_parts = { "  " }
+    for i, c in ipairs(meta.palette_colors) do
+      if type(c) == "table" and #c >= 3 then
+        if i > 1 then
+          color_chunks[#color_chunks + 1] = { " ", "Normal" }
+          idx_parts[#idx_parts + 1] = " "
+        end
+        color_chunks[#color_chunks + 1] = { "  ", bg_group(encoded_hex(c, cfg.color_space)) }
+        idx_parts[#idx_parts + 1] = ("%-2d"):format(i - 1)
+      end
+    end
+    vlines[#vlines + 1] = color_chunks
+    vlines[#vlines + 1] = { { table.concat(idx_parts), "ShaderPeekHint" } }
+  end
+
+  -- F17 区间端点标注
+  if kind == "range" and type(meta.range) == "table" and type(meta.range.min) == "number" and type(meta.range.max) == "number" then
+    local ep_text
+    if semantics and type(semantics.range_endpoints) == "function" then
+      local ok, s = pcall(semantics.range_endpoints, meta.range.min, meta.range.max, tonumber(item.value) or 0.5)
+      if ok and type(s) == "string" then
+        ep_text = s
+      end
+    end
+    if not ep_text then
+      ep_text = ("└%s──线性 %s──%s┘"):format(
+        fmt_num(meta.range.min, 2),
+        fmt_num(tonumber(item.value) or 0, 2),
+        fmt_num(meta.range.max, 2)
+      )
+    end
+    vlines[#vlines + 1] = { { "  " .. ep_text, "ShaderPeekRangeMid" } }
+  end
+
+  -- F13 / F14 / F23 / F25 详情
+  if type(meta.unit_desc) == "string" and meta.unit_desc ~= "" then
+    vlines[#vlines + 1] = { { "  单位: " .. meta.unit_desc, "ShaderPeekDetail" } }
+  end
+  if type(meta.known_const) == "string" and meta.known_const ~= "" then
+    vlines[#vlines + 1] = { { "  身份: " .. meta.known_const, "ShaderPeekDetail" } }
+  end
+  if type(meta.freq_info) == "table" then
+    local ftext = format_freq_info(item, semantics)
+    if ftext then
+      vlines[#vlines + 1] = { { "  频率: " .. ftext, "ShaderPeekDetail" } }
+    end
+  end
+  if type(meta.same_count) == "number" and meta.same_count > 1 then
+    vlines[#vlines + 1] = { { ("  同值出现: ×%d"):format(meta.same_count), "ShaderPeekHint" } }
+  end
+
+  return vlines
 end
 
 ---清空本命名空间的全部装饰。
@@ -435,6 +866,7 @@ function M.render(bufnr, first, last)
     return 0
   end
 
+  local expanded_rows = (sp._expanded and sp._expanded[bufnr]) or {}
   local max_marks = (cfg.limits and cfg.limits.max_marks) or 2000
   local row_buckets = {}
   local row_order = {}
@@ -442,10 +874,17 @@ function M.render(bufnr, first, last)
     local row = item.row
     if not (first and last and (row < first or row > last)) then
       local ok_item, inlines, eols = pcall(collect_item_decor, item, cfg)
-      if ok_item and (#(inlines or {}) > 0 or #(eols or {}) > 0) then
+      local vlines = {}
+      if expanded_rows[row] then
+        local ok_exp, exp = pcall(collect_expanded_lines, item, cfg)
+        if ok_exp and type(exp) == "table" then
+          vlines = exp
+        end
+      end
+      if ok_item and (#(inlines or {}) > 0 or #(eols or {}) > 0 or #vlines > 0) then
         local bucket = row_buckets[row]
         if not bucket then
-          bucket = { inlines = {}, eols = {} }
+          bucket = { inlines = {}, eols = {}, virt_lines = {} }
           row_buckets[row] = bucket
           row_order[#row_order + 1] = row
         end
@@ -454,6 +893,9 @@ function M.render(bufnr, first, last)
         end
         for _, ec in ipairs(eols) do
           bucket.eols[#bucket.eols + 1] = ec
+        end
+        for _, vl in ipairs(vlines) do
+          bucket.virt_lines[#bucket.virt_lines + 1] = vl
         end
       end
     end
@@ -477,6 +919,18 @@ function M.render(bufnr, first, last)
         return marks
       end
       mark(bufnr, row, -1, { { "  " .. best_eol.text, best_eol.group or "ShaderPeekResult" } }, "eol", 5)
+      marks = marks + 1
+    end
+    if #bucket.virt_lines > 0 then
+      if marks >= max_marks then
+        return marks
+      end
+      vim.api.nvim_buf_set_extmark(bufnr, ns, row, 0, {
+        virt_lines = bucket.virt_lines,
+        priority = 5,
+        undo_restore = false,
+        strict = false,
+      })
       marks = marks + 1
     end
   end

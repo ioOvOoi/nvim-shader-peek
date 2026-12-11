@@ -8,6 +8,7 @@ local M = {}
 -- 最近一次调节参数，供 `.` 重放（重放不再经过映射）。
 M._last = nil
 M._pending = nil
+M._locked_comp = {}
 
 local function termcodes(s)
   return vim.api.nvim_replace_termcodes(s, true, false, true)
@@ -69,6 +70,9 @@ function M.resolve_at(bufnr, row, col)
 
   local exact_item
   local right
+  local locked = M._locked_comp[bufnr]
+  local locked_idx = (locked and locked.row == row and vim.uv.now() <= locked.expires) and locked.idx or nil
+
   local function consider(cand)
     if cand.row ~= row then
       return
@@ -82,6 +86,20 @@ function M.resolve_at(bufnr, row, col)
     local meta = item.meta or {}
     local comps = meta.components
     if type(comps) == "table" then
+      if locked_idx and comps[locked_idx] then
+        local lc = comps[locked_idx]
+        if (lc.row or row) == row then
+          return {
+            item = item,
+            comp = lc,
+            index = locked_idx,
+            row = row,
+            col_start = lc.col_start,
+            col_end = lc.col_end,
+            text = lc.text or text_of(lc.col_start, lc.col_end),
+          }
+        end
+      end
       for i, c in ipairs(comps) do
         local crow = c.row or row
         if crow == row then
@@ -131,6 +149,12 @@ function M.resolve_at(bufnr, row, col)
   return right
 end
 
+---@param hit table|nil
+---@return boolean
+local function is_structural(hit)
+  return hit ~= nil and hit.item ~= nil and type(hit.item.meta) == "table" and hit.item.meta.structural == true
+end
+
 ---@param hit table
 ---@return boolean
 local function adjustable(hit)
@@ -138,6 +162,9 @@ local function adjustable(hit)
     return false
   end
   local meta = hit.item.meta or {}
+  if meta.structural == true then
+    return false
+  end
   if meta.is_int then
     return false
   end
@@ -171,6 +198,20 @@ local function apply_hit(bufnr, hit, dir, count, step_mod, joined)
     return nil
   end
   write(bufnr, hit.row, hit.col_start, hit.col_end, repl, joined)
+  local sp = require("shader-peek")
+  local ledger = sp.require_opt("shader-peek.ledger")
+  if ledger and type(ledger.record) == "function" then
+    local meta = (hit.item and hit.item.meta) or {}
+    pcall(ledger.record, bufnr, {
+      row = hit.row,
+      name = meta.origin or meta.name or (hit.index and ("comp#" .. tostring(hit.index))) or (hit.item and hit.item.kind) or "const",
+      old_text = text,
+      new_text = repl,
+      col_start = hit.col_start,
+      col_end = hit.col_start + #repl,
+      time = os.time(),
+    })
+  end
   return hit.col_start, hit.col_start + #repl
 end
 
@@ -203,6 +244,11 @@ function M.operator()
   else
     local pos = vim.api.nvim_win_get_cursor(0)
     local hit = M.resolve_at(bufnr, pos[1] - 1, pos[2])
+    if is_structural(hit) then
+      vim.notify("⚠ 结构常量，调整几乎总是错的（可用 <leader>sf 翻转极性）", vim.log.levels.WARN)
+      M._pending = nil
+      return
+    end
     if not adjustable(hit) and p.row and p.col then
       hit = M.resolve_at(bufnr, p.row, p.col)
     end
@@ -248,6 +294,11 @@ function M.handle(dir)
   local step_mod = sp.require_opt("shader-peek.step")
   local pos = vim.api.nvim_win_get_cursor(0)
   local hit = M.resolve_at(bufnr, pos[1] - 1, pos[2])
+
+  if sp.enabled(bufnr) and sp.config.features.adjust and is_structural(hit) then
+    vim.notify("⚠ 结构常量，调整几乎总是错的（可用 <leader>sf 翻转极性）", vim.log.levels.WARN)
+    return
+  end
 
   if not (sp.enabled(bufnr) and sp.config.features.adjust and step_mod and adjustable(hit)) then
     -- 原生行为：保留 nrformats、hex、count 语义。
@@ -316,27 +367,144 @@ local function restore_prev(bufnr, mode, lhs, prev)
   end
 end
 
+---锁定当前行向量的第 index 个分量（<leader>s1..4）。
+---在 3 秒内紧接着的 <C-a>/<C-x> 会直接命中该分量，并将光标移动到分量起点。
+---@param bufnr integer|nil
+---@param index integer 1..4
+---@return boolean
+function M.lock_component(bufnr, index)
+  bufnr = (bufnr and bufnr ~= 0) and bufnr or vim.api.nvim_get_current_buf()
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    return false
+  end
+  local sp = require("shader-peek")
+  local parse = sp.require_opt("shader-peek.parse")
+  if not parse then
+    return false
+  end
+  local row = vim.api.nvim_win_get_cursor(0)[1] - 1
+  local ok, items = pcall(parse.scan, bufnr, row + 1, row + 1)
+  if not ok or type(items) ~= "table" then
+    return false
+  end
+  for _, item in ipairs(items) do
+    local comps = item.meta and item.meta.components
+    if type(comps) == "table" and comps[index] then
+      local c = comps[index]
+      local crow = c.row or row
+      M._locked_comp[bufnr] = {
+        idx = index,
+        row = crow,
+        expires = vim.uv.now() + 3000,
+      }
+      if vim.api.nvim_get_current_buf() == bufnr then
+        pcall(vim.api.nvim_win_set_cursor, 0, { crow + 1, c.col_start })
+      end
+      return true
+    end
+  end
+  vim.notify(("shader-peek: 当前行没有第 %d 分量"):format(index), vim.log.levels.INFO)
+  return false
+end
+
 M._saved = {}
 
----给 buffer 挂 <C-a>/<C-x>（含视觉模式）。重复调用无副作用。
+---调用 refactor 模块的辅助函数（可选依赖）。
+---@param fn_name string
+---@param ... any
+local function call_refactor(fn_name, ...)
+  local sp = require("shader-peek")
+  local ref = sp.require_opt("shader-peek.refactor")
+  if not ref or type(ref[fn_name]) ~= "function" then
+    vim.notify("shader-peek: refactor 模块不可用", vim.log.levels.WARN)
+    return
+  end
+  ref[fn_name](...)
+end
+
+---给 buffer 挂 <C-a>/<C-x>（含视觉模式）及 M2/M3 键位。重复调用无副作用。
 ---@param bufnr integer
 function M.bind(bufnr)
+  M.unbind(bufnr)
   local sp = require("shader-peek")
-  local km = sp.config.keymaps
-  M._saved[bufnr] = M._saved[bufnr] or {}
+  local km = sp.config.keymaps or {}
+  local feats = sp.config.features or {}
+  M._saved[bufnr] = {}
   local saved = M._saved[bufnr]
-  local defs = {
-    { mode = "n", lhs = km.adjust_next, fn = function() M.handle(1) end, desc = "shader-peek: 加一步" },
-    { mode = "n", lhs = km.adjust_prev, fn = function() M.handle(-1) end, desc = "shader-peek: 减一步" },
-    { mode = "x", lhs = km.adjust_next, fn = function() M.visual(1) end, desc = "shader-peek: 选中行加一步" },
-    { mode = "x", lhs = km.adjust_prev, fn = function() M.visual(-1) end, desc = "shader-peek: 选中行减一步" },
-  }
+  local defs = {}
+
+  if feats.adjust then
+    if km.adjust_next and km.adjust_next ~= "" then
+      defs[#defs + 1] = { mode = "n", lhs = km.adjust_next, fn = function() M.handle(1) end, desc = "shader-peek: 加一步" }
+      defs[#defs + 1] = { mode = "x", lhs = km.adjust_next, fn = function() M.visual(1) end, desc = "shader-peek: 选中行加一步" }
+    end
+    if km.adjust_prev and km.adjust_prev ~= "" then
+      defs[#defs + 1] = { mode = "n", lhs = km.adjust_prev, fn = function() M.handle(-1) end, desc = "shader-peek: 减一步" }
+      defs[#defs + 1] = { mode = "x", lhs = km.adjust_prev, fn = function() M.visual(-1) end, desc = "shader-peek: 选中行减一步" }
+    end
+    local prefix = km.lock_comp_prefix
+    if type(prefix) == "string" and prefix ~= "" then
+      for i = 1, 4 do
+        defs[#defs + 1] = {
+          mode = "n",
+          lhs = prefix .. tostring(i),
+          fn = function() M.lock_component(bufnr, i) end,
+          desc = ("shader-peek: 锁定第 %d 分量"):format(i),
+        }
+      end
+    end
+  end
+
+  if km.expand_line and km.expand_line ~= "" and sp.decor_enabled() then
+    defs[#defs + 1] = {
+      mode = "n",
+      lhs = km.expand_line,
+      fn = function() sp.toggle_expand(bufnr) end,
+      desc = "shader-peek: 展开/收起当前行详情",
+    }
+  end
+
+  if feats.refactor then
+    if km.flip_polarity and km.flip_polarity ~= "" then
+      defs[#defs + 1] = {
+        mode = "n",
+        lhs = km.flip_polarity,
+        fn = function() call_refactor("flip_polarity", bufnr) end,
+        desc = "shader-peek: 翻转结构常量极性",
+      }
+    end
+    if km.next_same and km.next_same ~= "" then
+      defs[#defs + 1] = {
+        mode = "n",
+        lhs = km.next_same,
+        fn = function() call_refactor("jump_same", bufnr, 1) end,
+        desc = "shader-peek: 下一个同值站点",
+      }
+    end
+    if km.prev_same and km.prev_same ~= "" then
+      defs[#defs + 1] = {
+        mode = "n",
+        lhs = km.prev_same,
+        fn = function() call_refactor("jump_same", bufnr, -1) end,
+        desc = "shader-peek: 上一个同值站点",
+      }
+    end
+    if km.goto_def and km.goto_def ~= "" then
+      defs[#defs + 1] = {
+        mode = "n",
+        lhs = km.goto_def,
+        fn = function() call_refactor("goto_definition", bufnr) end,
+        desc = "shader-peek: 跳转到常量/宏定义",
+      }
+    end
+  end
+
   for _, d in ipairs(defs) do
     local key = d.mode .. ":" .. d.lhs
     if not saved[key] then
-      saved[key] = save_prev(bufnr, d.mode, d.lhs) or false
+      saved[key] = { mode = d.mode, lhs = d.lhs, prev = save_prev(bufnr, d.mode, d.lhs) }
     end
-    vim.keymap.set(d.mode, d.lhs, d.fn, { buffer = bufnr, desc = d.desc, nowait = true })
+    vim.keymap.set(d.mode, d.lhs, d.fn, { buffer = bufnr, desc = d.desc, nowait = true, silent = true })
   end
 end
 
@@ -344,22 +512,14 @@ end
 ---@param bufnr integer
 function M.unbind(bufnr)
   if not vim.api.nvim_buf_is_valid(bufnr) then
+    M._saved[bufnr] = nil
     return
   end
-  local sp = require("shader-peek")
-  local km = sp.config.keymaps
-  local saved = (M._saved[bufnr]) or {}
-  for _, d in ipairs({
-    { mode = "n", lhs = km.adjust_next },
-    { mode = "n", lhs = km.adjust_prev },
-    { mode = "x", lhs = km.adjust_next },
-    { mode = "x", lhs = km.adjust_prev },
-  }) do
-    local key = d.mode .. ":" .. d.lhs
-    local prev = saved[key]
-    pcall(vim.api.nvim_buf_del_keymap, bufnr, d.mode, d.lhs)
-    if type(prev) == "table" then
-      restore_prev(bufnr, d.mode, d.lhs, prev)
+  local saved = M._saved[bufnr] or {}
+  for _, entry in pairs(saved) do
+    pcall(vim.api.nvim_buf_del_keymap, bufnr, entry.mode, entry.lhs)
+    if type(entry.prev) == "table" then
+      restore_prev(bufnr, entry.mode, entry.lhs, entry.prev)
     end
   end
   M._saved[bufnr] = nil
