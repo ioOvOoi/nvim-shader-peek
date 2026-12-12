@@ -36,6 +36,8 @@ local KNOWN_CONSTANTS = {
 ---@param text string|nil
 ---@return string|nil
 function M.identify_constant(val, text)
+  local label = require('shader-peek.api').constant(val, text)
+  if label then return label end
   if type(text) == "string" then
     local cleaned = text:gsub("%s+", ""):gsub("[fFhHlL]+$", "")
     if cleaned == "1/255" or cleaned == "1.0/255.0" or cleaned == "1.0/255" or cleaned == "1/255.0" then
@@ -61,6 +63,8 @@ end
 ---@param range table|nil
 ---@return string
 function M.format_unit(val, unit, range)
+  local label = require('shader-peek.api').call('units', unit, val, range)
+  if type(label) == 'string' then return label end
   if type(val) ~= "number" then
     return tostring(unit or "")
   end

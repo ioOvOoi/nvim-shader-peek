@@ -650,6 +650,10 @@ local function eval_call(func_name, arg_results)
     }, false)
   end
 
+  local args = {}
+  for i, arg in ipairs(arg_results) do args[i] = arg.value end
+  local value = require('shader-peek.api').call('functions', func_name, unpack(args))
+  if type(value) == 'number' and is_finite(value) then return ok_val(value, false) end
   return err_val("unsupported function: " .. tostring(func_name))
 end
 
