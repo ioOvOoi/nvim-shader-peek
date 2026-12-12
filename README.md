@@ -63,17 +63,26 @@ require("shader-peek").setup({
     float = true,
     curve = true,
     refactor = true,
+    probe = true,     -- 代入声明的虚拟输入后给近似值
+    interval = true,  -- 推导表达式值域区间
   },
   filetypes = { "hlsl", "glsl", "shaderlab", "gdshader" },
   color_space = "auto",   -- "auto" | "linear" | "srgb"：只影响行尾先显示哪个
   precision = 4,          -- 常量折叠显示几位有效数字
   debounce_ms = 120,
   swatch_width = 2,
-  bar_width = 8,
+  bar_width = 2,          -- 默认与色块同宽，避免长条干扰阅读
   bar_scope = "parameters", -- "parameters"：只给属性与宏挂条；"all"：任何标量都挂
   color_scope = "constructors", -- "constructors" | "all"
   units = {},             -- 按变量名配置单位与量程，如 { _OutlineWidth = { unit = "uv", range = { 0, 0.2 } } }
   unit_file = ".shader-peek.toml", -- 项目级单位配置文件名
+  probe = {               -- 虚拟输入探测：只代入显式声明的名字
+    values = {
+      uv = { 0.5, 0.5, 0, 0 },
+      time = 0,
+    },
+    max_assumptions = 3,  -- 假设条数超过此值则放弃探测
+  },
   keymaps = {
     enable = true,
     adjust_next = "<C-a>",
@@ -107,11 +116,23 @@ scale = "log"
 
 `bar_scope = "parameters"` 是刻意的默认值：`(nDotL + 1.0) * 0.5` 里的 `1.0` 和 `0.5` 是结构常量，给它们挂条会把代码挤满，也会诱导你改错东西。
 
+## 含变量的表达式怎么显示
+
+常量折叠只对纯常量生效。遇到 `uv`、`nDotL`、Unity `Properties` 里的材质参数这类运行期变量时，插件的处理顺序是：
+
+| 情况 | 行尾显示 |
+|---|---|
+| 全部变量都能在 `probe.values` 或 `Properties` 默认值里找到 | `[uv=0.5, _RampBlend=1] ≈0.5` |
+| 变量没有值，但能按名字推出值域（`uv`→`[0,1]`、`nDotL`→`[-1,1]`、`*Mask`→`[0,1]`） | `[uv∈0..1] ∈ [0.10, 0.90]` |
+| 既没有值也推不出值域 | 不显示任何注解（绝不编造数字） |
+
+`probe.max_assumptions` 限制一条表达式最多代入几个假设，超过就整体放弃。`<leader>s<CR>` 展开后可以看到完整的「假设:」与「值域:」两行。
+
 ## 命令与键位
 
 | 命令 / 键位 | 作用 |
 |---|---|
-| `:ShaderPeekToggle [feature]` | 开关全部或单个 feature（`swatch` `bar` `eval` `adjust` `float` `curve` `refactor`） |
+| `:ShaderPeekToggle [feature]` | 开关全部或单个 feature（`swatch` `bar` `eval` `adjust` `float` `curve` `refactor` `probe` `interval`） |
 | `:ShaderPeekHealth` | 列出模块、解析器、当前 buffer 站点数 |
 | `:ShaderPeekDiff` | 对比当前 buffer 常量改动并填充 quickfix |
 | `:ShaderPeekLedger` | 打开会话内常量改动台账（支持 `d`/`u` 逐条回退） |

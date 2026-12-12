@@ -27,15 +27,21 @@
       float = true,
       curve = true,
       refactor = true,
+      probe = true,
+      interval = true,
     },
     filetypes = { "hlsl", "glsl", "shaderlab", "gdshader" },
     color_space = "auto", -- "auto" | "linear" | "srgb"
     precision = 4,
     debounce_ms = 120,
     swatch_width = 2,
-    bar_width = 8,
+    bar_width = 2,
     units = {},
     unit_file = ".shader-peek.toml",
+    probe = {
+      values = { uv = { 0.5, 0.5, 0, 0 }, time = 0 },
+      max_assumptions = 3,
+    },
     keymaps = {
       enable = true,
       adjust_next = "<C-a>",
