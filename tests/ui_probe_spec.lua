@@ -107,6 +107,8 @@ describe("shader-peek M4 probe/interval 渲染", function()
       }
     end
     package.preload["shader-peek.eval"] = function()
+      -- 快照也会在 FileType 时求值，未模拟的声明按未知值处理。
+      eval_impl.eval_text = eval_impl.eval_text or function() return { ok = false } end
       return eval_impl
     end
     package.preload["shader-peek.semantics"] = function()
