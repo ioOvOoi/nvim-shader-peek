@@ -1427,6 +1427,15 @@ local function eval_interval_call(fn_name, args)
     return ok_iv(0, 1, false)
   end
 
+  if fn_name == "dot" then
+    if #args ~= 2 or not args[1].is_vec or not args[2].is_vec then
+      return err_iv("dot expects two vectors")
+    end
+    local result = semantics.interval_dot(args[1].comps, args[2].comps)
+    if not result then return err_iv("invalid dot interval") end
+    return ok_iv(result.lo, result.hi, result.lo == result.hi)
+  end
+
   if fn_name == "clamp" then
     if #args ~= 3 or args[1].is_vec or args[2].is_vec or args[3].is_vec then
       return err_iv("clamp expects 3 scalar arguments")
@@ -1440,12 +1449,9 @@ local function eval_interval_call(fn_name, args)
       local nhi = math.max(lo_b.lo, math.min(hi_b.lo, x.hi))
       return ok_iv(nlo, nhi, x.exact)
     end
-    local m1 = semantics.interval_binary("max", x, lo_b)
-    local m2 = m1 and semantics.interval_binary("min", m1, hi_b)
-    if not m2 then
-      return err_iv("clamp interval failed")
-    end
-    return ok_iv(m2.lo, m2.hi, false)
+    local result = semantics.interval_clamp(x, lo_b, hi_b)
+    if not result then return err_iv("invalid clamp bounds") end
+    return ok_iv(result.lo, result.hi, false)
   end
 
   if fn_name == "lerp" or fn_name == "mix" then
@@ -1457,25 +1463,9 @@ local function eval_interval_call(fn_name, args)
       local v = TERNARY_MATH[fn_name](a.lo, b.lo, t.lo)
       return ok_iv(v, v, true)
     end
-    -- 线性插值在 [a.lo,a.hi]x[b.lo,b.hi]x[t.lo,t.hi] 的极值必在 8 个角点取得
-    local min_v, max_v = math.huge, -math.huge
-    for _, av in ipairs({ a.lo, a.hi }) do
-      for _, bv in ipairs({ b.lo, b.hi }) do
-        for _, tv in ipairs({ t.lo, t.hi }) do
-          local v = av + (bv - av) * tv
-          if not is_finite(v) then
-            return err_iv("non-finite lerp result")
-          end
-          if v < min_v then
-            min_v = v
-          end
-          if v > max_v then
-            max_v = v
-          end
-        end
-      end
-    end
-    return ok_iv(min_v, max_v, false)
+    local lerp = semantics.interval_lerp(a, b, t)
+    if not lerp then return err_iv("non-finite lerp result") end
+    return ok_iv(lerp.lo, lerp.hi, false)
   end
 
   if fn_name == "smoothstep" then
@@ -1483,6 +1473,7 @@ local function eval_interval_call(fn_name, args)
       return err_iv("smoothstep expects 3 scalar arguments")
     end
     local e0, e1, x = args[1], args[2], args[3]
+    if e0.hi >= e1.lo then return err_iv("invalid smoothstep bounds") end
     if e0.exact and e1.exact and x.exact then
       local v, errmsg = TERNARY_MATH.smoothstep(e0.lo, e1.lo, x.lo)
       if not v then

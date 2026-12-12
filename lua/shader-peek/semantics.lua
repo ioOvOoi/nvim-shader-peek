@@ -365,43 +365,201 @@ function M.interval_binary(op, a, b)
   elseif op == "max" then
     return make_iv(math.max(alo, blo), math.max(ahi, bhi))
   elseif op == "pow" then
-    if blo == bhi then
-      local p = blo
-      if p == 0 then
-        if alo <= 0 and ahi >= 0 then
-          return nil
-        end
-        return { lo = 1, hi = 1 }
-      end
-      if alo > 0 or (alo >= 0 and p > 0) then
-        if p > 0 then
-          return make_iv(alo ^ p, ahi ^ p)
-        end
-        if alo <= 0 then
-          return nil
-        end
-        return make_iv(ahi ^ p, alo ^ p)
-      end
-      if p > 0 and p == math.floor(p) then
-        if p % 2 == 1 then
-          return make_iv(alo ^ p, ahi ^ p)
-        elseif ahi <= 0 then
-          return make_iv(ahi ^ p, alo ^ p)
-        else
-          return make_iv(0, math.max(alo ^ p, ahi ^ p))
-        end
-      end
-      return nil
-    elseif alo == ahi and alo > 0 then
-      if alo >= 1 then
-        return make_iv(alo ^ blo, alo ^ bhi)
-      end
-      return make_iv(alo ^ bhi, alo ^ blo)
-    end
-    return nil
+    return M.interval_pow(a, b)
   end
 
   return nil
+end
+
+---M5 pow 区间推导：正底数、负底数整数幂、零底数与指数区间。
+---负底数配非整数指数在实数域无定义，返回 nil 交给调用方诊断。
+---@param a { lo: number, hi: number }|number[]|number
+---@param b { lo: number, hi: number }|number[]|number
+---@return { lo: number, hi: number }|nil
+function M.interval_pow(a, b)
+  local alo, ahi = unpack_iv(a)
+  local blo, bhi = unpack_iv(b)
+  if not alo or not blo then
+    return nil
+  end
+
+  local function is_int(x)
+    return x == math.floor(x)
+  end
+
+  local function finite_pow(x, p)
+    if x < 0 and not is_int(p) then
+      return nil
+    end
+    if x == 0 and p < 0 then
+      return nil
+    end
+    local v = x ^ p
+    if v ~= v or v == math.huge or v == -math.huge then
+      return nil
+    end
+    return v
+  end
+
+  if blo == bhi then
+    local p = blo
+    if p == 0 then
+      if alo <= 0 and ahi >= 0 then
+        return nil
+      end
+      return { lo = 1, hi = 1 }
+    end
+    if p > 0 then
+      if alo >= 0 then
+        return make_iv(alo ^ p, ahi ^ p)
+      end
+      if ahi < 0 then
+        if not is_int(p) then
+          return nil
+        end
+        if p % 2 == 1 then
+          return make_iv(alo ^ p, ahi ^ p)
+        end
+        return make_iv(math.min(alo ^ p, ahi ^ p), math.max(alo ^ p, ahi ^ p))
+      end
+      if not is_int(p) then
+        return nil
+      end
+      if p % 2 == 1 then
+        return make_iv(alo ^ p, ahi ^ p)
+      end
+      return make_iv(0, math.max(alo ^ p, ahi ^ p))
+    end
+    -- p < 0：实数域要求底数严格为正。
+    if alo <= 0 then
+      return nil
+    end
+    return make_iv(ahi ^ p, alo ^ p)
+  end
+
+  if alo == ahi then
+    if alo == 0 then
+      if blo <= 0 then
+        return nil
+      end
+      return { lo = 0, hi = 0 }
+    end
+    if alo < 0 then
+      return nil
+    end
+    local v1 = finite_pow(alo, blo)
+    local v2 = finite_pow(alo, bhi)
+    if not v1 or not v2 then
+      return nil
+    end
+    return make_iv(math.min(v1, v2), math.max(v1, v2))
+  end
+
+  if alo > 0 then
+    local corners = {
+      finite_pow(alo, blo),
+      finite_pow(alo, bhi),
+      finite_pow(ahi, blo),
+      finite_pow(ahi, bhi),
+    }
+    if not corners[1] or not corners[2] or not corners[3] or not corners[4] then return nil end
+    local lo_v, hi_v
+    for _, v in ipairs(corners) do
+      if not v then
+        return nil
+      end
+      lo_v = lo_v and math.min(lo_v, v) or v
+      hi_v = hi_v and math.max(hi_v, v) or v
+    end
+    -- 指数区间跨 0（任何正底数的 0 次幂）或底数区间含 1 时，1 一定可取到。
+    if (blo <= 0 and bhi >= 0) or (alo <= 1 and ahi >= 1) then
+      lo_v = math.min(lo_v, 1)
+      hi_v = math.max(hi_v, 1)
+    end
+    return make_iv(lo_v, hi_v)
+  end
+
+  -- 底数区间跨 0 或含负值：只在指数全为正时给出保守上界。
+  if alo < 0 or blo <= 0 then
+    return nil
+  end
+  local v1 = finite_pow(ahi, blo)
+  local v2 = finite_pow(ahi, bhi)
+  if not v1 or not v2 then
+    return nil
+  end
+  return make_iv(0, math.max(v1, v2))
+end
+
+---M5 lerp/mix 区间推导：多元线性函数极值必在 8 个角点。
+---@param a { lo: number, hi: number }|number[]|number
+---@param b { lo: number, hi: number }|number[]|number
+---@param t { lo: number, hi: number }|number[]|number
+---@return { lo: number, hi: number }|nil
+function M.interval_lerp(a, b, t)
+  local alo, ahi = unpack_iv(a)
+  local blo, bhi = unpack_iv(b)
+  local tlo, thi = unpack_iv(t)
+  if not alo or not blo or not tlo then
+    return nil
+  end
+  local lo_v, hi_v = math.huge, -math.huge
+  for _, av in ipairs({ alo, ahi }) do
+    for _, bv in ipairs({ blo, bhi }) do
+      for _, tv in ipairs({ tlo, thi }) do
+        local v = av + (bv - av) * tv
+        if v ~= v or v == math.huge or v == -math.huge then
+          return nil
+        end
+        lo_v = math.min(lo_v, v)
+        hi_v = math.max(hi_v, v)
+      end
+    end
+  end
+  return make_iv(lo_v, hi_v)
+end
+
+---M5 clamp 区间推导；上下界反序时返回 nil。
+---@param x { lo: number, hi: number }|number[]|number
+---@param lo_b { lo: number, hi: number }|number[]|number
+---@param hi_b { lo: number, hi: number }|number[]|number
+---@return { lo: number, hi: number }|nil
+function M.interval_clamp(x, lo_b, hi_b)
+  local xlo, xhi = unpack_iv(x)
+  local blo, bhi = unpack_iv(lo_b)
+  local hlo, hhi = unpack_iv(hi_b)
+  if not xlo or not blo or not hlo then
+    return nil
+  end
+  if bhi > hlo then
+    return nil
+  end
+  return make_iv(math.max(blo, math.min(hlo, xlo)), math.max(bhi, math.min(hhi, xhi)))
+end
+
+---M5 dot 区间推导：逐分量乘加，输入为标量区间数组。
+---@param a_comps { lo: number, hi: number }[]
+---@param b_comps { lo: number, hi: number }[]
+---@return { lo: number, hi: number }|nil
+function M.interval_dot(a_comps, b_comps)
+  if type(a_comps) ~= "table" or type(b_comps) ~= "table" then
+    return nil
+  end
+  if #a_comps == 0 or #a_comps ~= #b_comps then
+    return nil
+  end
+  local lo_sum, hi_sum = 0, 0
+  for i = 1, #a_comps do
+    local alo, ahi = unpack_iv(a_comps[i])
+    local blo, bhi = unpack_iv(b_comps[i])
+    if not alo or not blo then
+      return nil
+    end
+    local p1, p2, p3, p4 = alo * blo, alo * bhi, ahi * blo, ahi * bhi
+    lo_sum = lo_sum + math.min(p1, p2, p3, p4)
+    hi_sum = hi_sum + math.max(p1, p2, p3, p4)
+  end
+  return make_iv(lo_sum, hi_sum)
 end
 
 ---M4 格式化区间文本；`lo == hi` 时返回 `"= 0.50"`。
