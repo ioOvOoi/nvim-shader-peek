@@ -241,3 +241,56 @@ bar_width = 2                    -- 与 swatch_width 同宽
 - 不得为未知标识符编造数值（`assume = 0.5` 一类全局猜测禁止）。
 - 不得改动 `lua/shader-peek/{refactor,ledger,include,curve}.lua`、`ftdetect/`、`queries/`。
 - 不得 `git add` / `commit` / `push`，由主 Agent 统一合并。
+
+---
+
+## 7. M4 接线：让含变量的表达式真正进入渲染管线
+
+M4 引擎与渲染层已合并（98/98 通过），但 §6.6 的真实验收仍未成立：`parse.lua` 只在 `eval` 成功时建 item，因此含未解析变量的表达式**根本不会产出 item**，M4 注解在真实文件上永远不出现。本节定义两侧接线。
+
+### 7.1 `parse.lua`：产出「未解析表达式」item（Worker D 所有）
+
+- 触发条件（全部满足才产出）：
+  1. `config.features.probe` 或 `config.features.interval` 为真；
+  2. 该表达式 `eval` 失败（含未解析标识符），且不是已经产出的 `structural` / `macro` / `range` / `curve` item；
+  3. 表达式节点类型属于值表达式：`call_expression` / `binary_expression` / `parenthesized_expression` / `unary_expression` / `conditional_expression` / `cast_expression`；
+  4. 文本长度 ≤ 200 字节，自由标识符个数在 `1..6` 之间。
+- item 形状：
+
+```lua
+{
+  kind = "expr",
+  row = <0-idx>, col_start = <0-idx>, col_end = <0-idx>, end_row = <0-idx>,
+  value = nil,
+  meta = {
+    unresolved = true,
+    text = "<表达式源码文本>",
+    vars = { "<自由标识符>", ... },   -- 已排序、去重
+    node_type = "<treesitter 节点类型>",
+  },
+}
+```
+
+- 自由标识符判定：跳过函数名（`call_expression` 的 `function` 子树）、swizzle/字段名（`field_expression` 的 `field`）、类型名、内建常量（`PI`/`TAU`/`E`）、以及 `preproc_arg` 内的宏名。
+- **嵌套去重**：同一行内若一个未解析表达式完全包含另一个，只产出最外层那个；已被其它 item 覆盖的行区间不再产出。
+- **数量上限**：单次 `scan` 最多产出 `MAX_UNRESOLVED = 200` 个此类 item，超出后停止产出（只降级，不报错）。
+- 现有所有 item 的字段与行为不变；`tests/core_spec.lua`、`tests/core_m2_m3_spec.lua`、`tests/e2e_m2_m3_spec.lua` 必须继续全绿。
+
+### 7.2 `init.lua`：功能开关白名单（Worker D 所有）
+
+- `M.features`（`:ShaderPeekToggle` 的白名单）必须包含 `probe` 与 `interval`，使 `:ShaderPeekToggle probe` / `:ShaderPeekToggle interval` 生效，并触发一次重建。
+- 关闭时不清除已有常量折叠注解（`eval` 独立）。
+
+### 7.3 `decor.lua`：兼容 `meta.text` 路径（Worker E 所有）
+
+- `collect_m4(item, cfg, bufnr)` 在缺少 `meta.node` 时：probe 走 `eval.eval_text(meta.text, env)`，interval 走 `eval.eval_text_interval(meta.text, env)`；两条路径都必须 `pcall` 包裹。
+- 假设名单优先取 `meta.vars`，其次才从 `meta.node` 自行提取；只保留在 `probe.inputs(bufnr)` 中存在同名键的变量，不参与求值的变量不写进前缀。
+- 若 `meta.vars` 里没有任何变量可解析（既无 probe 值也无可推导值域），**整个 item 不产出任何 mark**（保持安静，不制造噪音）。
+- 渲染输出形状不变：probe `"[uv=0.5] ≈0.5"`、interval `"[uv∈0..1] ∈ [0.10, 0.90]"`，每行最多 1 个 eol。
+
+### 7.4 验收（合并后由主 Agent 执行，Worker E 须自测）
+
+- 新增 fixture `tests/fixtures/probe_vars.shader`：包含 `Properties` 里的 `_RampBlend ("Ramp Blend", Range(0, 1)) = 1`，以及一行 CGPROGRAM 内的 `float t = _RampBlend * uv.x;`。
+- 期望：该行出现 probe 注解，前缀含 `_RampBlend=1` 与 `uv`，结果 `≈0.5`；`git status` 每行最多 1 个 eol。
+- 回归：`features.probe = false` 且 `features.interval = false` 时与 M3 输出一致（无新增 mark）。
+- `tests/ui_probe_real_spec.lua`（Worker E 新建）至少 3 个用例：真实 parse + 真实 probe 的 probe 注解、无解析变量时不产出 mark、两开关全关时与基线一致。
