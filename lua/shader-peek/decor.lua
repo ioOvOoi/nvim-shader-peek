@@ -470,14 +470,44 @@ local function collect_m4(item, cfg, bufnr)
     return nil
   end
 
+  local probe_names = {}
+  if feats.probe then
+    for _, name in ipairs(names) do
+      if env[name] ~= nil then
+        probe_names[#probe_names + 1] = name
+      end
+    end
+  end
+
+  local has_resolvable = #probe_names > 0
+  if not has_resolvable and feats.interval and type(semantics) == "table" and type(semantics.interval_for) == "function" then
+    for _, name in ipairs(names) do
+      local ok_iv, iv = pcall(semantics.interval_for, name)
+      if ok_iv and type(iv) == "table" then
+        has_resolvable = true
+        break
+      end
+    end
+  end
+  if not has_resolvable then
+    return nil
+  end
+
   local out = {}
 
-  if feats.probe and type(probe) == "table" and type(probe.describe) == "function" then
-    local ok_d, desc = pcall(probe.describe, names, env)
+  if feats.probe and #probe_names > 0 and type(probe) == "table" and type(probe.describe) == "function" then
+    local ok_d, desc = pcall(probe.describe, probe_names, env)
     if ok_d and type(desc) == "string" and desc ~= "" then
       local shown
       if node then
-        local ok_e, res = pcall(eval_mod.eval_node_with_env, node, bufnr, env)
+        if type(eval_mod.eval_node_with_env) == "function" then
+          local ok_e, res = pcall(eval_mod.eval_node_with_env, node, bufnr, env)
+          if ok_e and type(res) == "table" and res.ok then
+            shown = fmt_probe_value(res.value, precision)
+          end
+        end
+      elseif type(meta.text) == "string" and meta.text ~= "" and type(eval_mod.eval_text) == "function" then
+        local ok_e, res = pcall(eval_mod.eval_text, meta.text, env)
         if ok_e and type(res) == "table" and res.ok then
           shown = fmt_probe_value(res.value, precision)
         end
@@ -488,19 +518,19 @@ local function collect_m4(item, cfg, bufnr)
           text = "[" .. desc .. "] ≈" .. shown,
           group = "ShaderPeekProbe",
         }
-      end
-      -- 假设清单只用于展开态；条数超限时 probe.assumptions 自己返回 nil。
-      if type(probe.assumptions) == "function" then
-        local ok_a, list = pcall(probe.assumptions, names, env)
-        if ok_a and type(list) == "table" then
-          local parts = {}
-          for _, s in ipairs(list) do
-            if type(s) == "string" and s ~= "" then
-              parts[#parts + 1] = s
+        -- 假设清单只用于展开态；条数超限时 probe.assumptions 自己返回 nil。
+        if type(probe.assumptions) == "function" then
+          local ok_a, list = pcall(probe.assumptions, probe_names, env)
+          if ok_a and type(list) == "table" then
+            local parts = {}
+            for _, s in ipairs(list) do
+              if type(s) == "string" and s ~= "" then
+                parts[#parts + 1] = s
+              end
             end
-          end
-          if #parts > 0 then
-            out.assumptions = table.concat(parts, ", ")
+            if #parts > 0 then
+              out.assumptions = table.concat(parts, ", ")
+            end
           end
         end
       end
@@ -520,7 +550,7 @@ local function collect_m4(item, cfg, bufnr)
         iv = res
       end
     end
-    if not iv and type(meta.text) == "string" and type(eval_mod.eval_text_interval) == "function" then
+    if not iv and type(meta.text) == "string" and meta.text ~= "" and type(eval_mod.eval_text_interval) == "function" then
       local ok_i, res = pcall(eval_mod.eval_text_interval, meta.text, env)
       if ok_i and type(res) == "table" and res.ok then
         iv = res
