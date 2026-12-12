@@ -314,7 +314,7 @@ function M.register()
   command('ProbePreset', function(a) local r = M.apply_preset(a.args); if not r.ok then vim.notify(r.reason, vim.log.levels.ERROR) end end, { nargs = 1, complete = function() return M.preset_names() end })
   command('ProbeRefresh', function() M.refresh(current.source) end)
   command('ProbeRestore', M.restore)
-  command('Lab', function(a)
+  command('Plot', function(a)
     local curves = {}
     for _, expr in ipairs(a.fargs) do curves[#curves + 1] = { expr = expr, label = expr } end
     M.open_plot(#curves > 0 and { curves = curves } or nil)
@@ -326,6 +326,6 @@ function M.register()
     if not from or not to or not steps then vim.notify('扫描范围和步数必须是数字', vim.log.levels.ERROR); return end
     M.open_sweep({ expr = a.fargs[1], var = a.fargs[2], from = from, to = to, steps = steps })
   end, { nargs = '*' })
-  command('Funcs', M.open_functions)
+  command('Functions', M.open_functions)
 end
 return M

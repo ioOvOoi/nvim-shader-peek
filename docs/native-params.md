@@ -1,10 +1,6 @@
 # 参数浏览器与收藏
 
-在插件的 `setup()` 调用中注册命令（本模块不会修改公共入口）：
-
-```lua
-require("shader-peek.params").register()
-```
+插件的 `setup()` 已自动注册此模块。
 
 在已有 Tree-sitter 解析器的 shader buffer 中：
 

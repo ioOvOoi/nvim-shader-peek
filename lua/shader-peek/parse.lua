@@ -106,6 +106,11 @@ function M.health(bufnr)
     return false, "buffer filetype is empty"
   end
 
+  if ft == "wgsl" then
+    local ok, parser = pcall(vim.treesitter.get_parser, bufnr, ft)
+    if ok and parser then return true end
+    return false, "缺少 WGSL 解析器，请运行 :TSInstall wgsl"
+  end
   if ft == "shaderlab" then
     local ok_sl, err_sl = check_lang_health(bufnr, "shaderlab")
     if not ok_sl then
@@ -1658,6 +1663,7 @@ function M.scan(bufnr, first_row, last_row)
   end
 
   local ft = vim.bo[bufnr].filetype
+  if ft == "wgsl" then return require("shader-peek.wgsl").scan(bufnr, first_row, last_row) end
   local parser = vim.treesitter.get_parser(bufnr, ft)
   if not parser then
     return {}

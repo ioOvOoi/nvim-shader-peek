@@ -7,7 +7,7 @@ local NS_NAME = "shader_peek"
 -- 仅在 core 的 config.lua 缺席时使用。数值与 docs/CONTRACT.md 的「config.lua 默认值」一致。
 local FALLBACK_DEFAULTS = {
   features = { swatch = true, bar = true, eval = true, adjust = true, float = true, curve = true, refactor = true },
-  filetypes = { "hlsl", "glsl", "shaderlab", "gdshader" },
+  filetypes = { "hlsl", "glsl", "shaderlab", "gdshader", "wgsl" },
   color_space = "auto", -- "auto" | "linear" | "srgb"
   bar_scope = "parameters", -- "parameters" | "all"
   color_scope = "constructors", -- "constructors" | "all"
@@ -408,6 +408,7 @@ function M.setup(opts)
   M._expanded = M._expanded or {}
   M._setup_done = true
   M.register_commands()
+  require("shader-peek.native").setup()
 
   local aug = vim.api.nvim_create_augroup("shader_peek", { clear = true })
   M.augroup = aug

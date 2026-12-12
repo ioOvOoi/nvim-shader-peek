@@ -4,6 +4,13 @@ if vim.g.loaded_shader_peek then
 end
 vim.g.loaded_shader_peek = true
 
+if vim.fn.exists(":ShaderPeekPanel") == 0 then
+  vim.api.nvim_create_user_command("ShaderPeekPanel", function()
+    require("shader-peek").setup()
+    vim.cmd("ShaderPeekPanel")
+  end, { desc = "选择 Shader Peek 工具" })
+end
+
 vim.api.nvim_create_user_command("ShaderPeekToggle", function(opts)
   local sp = require("shader-peek")
   if not sp._setup_done then

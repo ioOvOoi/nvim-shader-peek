@@ -25,6 +25,12 @@ function M.list(bufnr, opts)
       }
     end
   end
+  for _, item in ipairs(require('shader-peek.api').parameters(bufnr)) do
+    if item.name:lower():find(query, 1, true) then
+      entries[#entries + 1] = { bufnr = bufnr, name = item.name, group = 'custom',
+        text = tostring(item.text or ''), row = item.row, col = 0 }
+    end
+  end
   table.sort(entries, function(a, b)
     if a.group ~= b.group then return a.group < b.group end
     if a.row ~= b.row then return a.row < b.row end

@@ -4,11 +4,7 @@
 
 ## 用法
 
-在 `require("shader-peek").setup()` 之前或之后执行一次：
-
-```lua
-require("shader-peek.viewport").setup()
-```
+插件的 `setup()` 已自动注册此模块。
 
 滚动、窗口尺寸变化、进入窗口和关闭窗口都会在 60 毫秒后刷新。`vim.g.shader_peek_view` 与 `setup` 参数都可以覆盖默认值：
 
@@ -28,10 +24,4 @@ require("shader-peek.viewport").setup({ debounce_ms = 0 })
 
 ## init.lua 接线建议
 
-不要把视口逻辑直接写进 `init.lua`。在 `M.setup` 的现有初始化完成、且 `shader-peek.decor` 已加载后，增加这一行：
-
-```lua
-require("shader-peek.viewport").setup()
-```
-
-位置应在 `M._setup_done = true` 之后。这样滚动回调可以安全调用 `render_now`。重复调用 `viewport.setup()` 会清空并重建 `shader_peek_viewport` 自动命令组，因此 `init.lua` 中只需要调用一次。
+重复调用 `viewport.setup()` 会重建 `shader_peek_viewport` 自动命令组。

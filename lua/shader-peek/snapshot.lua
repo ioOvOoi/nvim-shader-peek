@@ -170,12 +170,18 @@ end
 function M.register(opts)
   opts = opts or vim.g.shader_peek_snap or {}
   local aug = vim.api.nvim_create_augroup("shader_peek_snapshot", { clear = true })
-  vim.api.nvim_create_autocmd("BufReadPost", { group = aug, callback = function(args)
-    M.capture_initial(args.buf)
-  end })
-  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_loaded(buf) and not vim.bo[buf].modified then M.capture_initial(buf) end
+  local function capture(buf)
+    local cfg = require('shader-peek').config
+    if cfg and vim.api.nvim_buf_is_loaded(buf) and not vim.bo[buf].modified
+      and vim.tbl_contains(cfg.filetypes, vim.bo[buf].filetype)
+      and not require('shader-peek.viewport').is_large(buf) then
+      M.capture_initial(buf)
+    end
   end
+  vim.api.nvim_create_autocmd({ 'FileType', 'BufReadPost' }, {
+    group = aug, callback = function(args) capture(args.buf) end,
+  })
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do capture(buf) end
   vim.api.nvim_create_user_command("ShaderPeekSnapshot", function(args)
     report(function() M.save(0, args.args) end)
   end, { nargs = 1, desc = "保存命名参数快照" })

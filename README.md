@@ -39,7 +39,7 @@ _OutlineWidth ("Outline Width", Range(0, 1)) = 0.03▁▁▁▁▁▁▁▁  [0,
 ```lua
 {
   "ioOvOoi/nvim-shader-peek",
-  ft = { "hlsl", "glsl", "shaderlab", "gdshader" },
+  ft = { "hlsl", "glsl", "shaderlab", "gdshader", "wgsl" },
   opts = {},
 }
 ```
@@ -66,7 +66,7 @@ require("shader-peek").setup({
     probe = true,     -- 代入声明的虚拟输入后给近似值
     interval = true,  -- 推导表达式值域区间
   },
-  filetypes = { "hlsl", "glsl", "shaderlab", "gdshader" },
+  filetypes = { "hlsl", "glsl", "shaderlab", "gdshader", "wgsl" },
   color_space = "auto",   -- "auto" | "linear" | "srgb"：只影响行尾先显示哪个
   precision = 4,          -- 常量折叠显示几位有效数字
   debounce_ms = 120,
@@ -127,6 +127,25 @@ scale = "log"
 | 既没有值也推不出值域 | 不显示任何注解（绝不编造数字） |
 
 `probe.max_assumptions` 限制一条表达式最多代入几个假设，超过就整体放弃。`<leader>s<CR>` 展开后可以看到完整的「假设:」与「值域:」两行。
+
+## 原生工具
+
+调用 `setup()` 后运行 `:ShaderPeekPanel` 选择无需必填参数的命令。下表每条命令都要加 `:ShaderPeek` 前缀，例如 `:ShaderPeekPlot x x*x`。全部使用字符和文本，无需图片协议。
+
+| 命令后缀 | 用途 |
+|---|---|
+| `Params [关键词] / Watch` | [搜索参数、跳转与收藏](docs/native-params.md) |
+| `Color / Tune / Copy / Paste` | [调整颜色和数值，回车应用，Esc 取消](docs/native-tune.md) |
+| `Diagnose` | [检查除零、函数定义域和精度](docs/native-math.md) |
+| `Probe / ProbePreset / ProbeRefresh / ProbeRestore` | [编辑输入、切换预设、刷新和恢复](docs/native-probe.md) |
+| `Plot x x*x / Sweep pow(x,k) k 1 3 3 / Functions` | [对比字符曲线、扫描参数和查询函数](docs/native-probe.md) |
+| `Snapshot A / Compare A current / Restore A` | [保存、比较和恢复会话快照](docs/native-snap.md) |
+| `Index / References / Impact` | [查找项目声明、文本引用及 include 影响](docs/native-index.md) |
+| `Inspect / Formula / FormulaCopy / FormulaExtract` | [逐步求值、预览或复制 LaTeX 文本、提取注释公式](docs/native-formula.md) |
+
+[大文件视口模式](docs/native-view.md) 自动限制装饰范围。WGSL 行内显示需要 `:TSInstall wgsl`，支持单行数值和向量声明。项目索引可独立使用。
+
+可在 Neovim 配置中注册扩展，例如 `local remove = require('shader-peek.api').register('functions', 'twice', function(x) return 2*x end)`。调用 `remove()` 注销。还支持 units、constants、colors 和 parameters。参数回调接收缓冲区编号，返回由 `{ name = 'gain', row = 0 }` 组成的列表。颜色回调结果保存在 `color.analyze` 的 annotations 字段中。
 
 ## 命令与键位
 

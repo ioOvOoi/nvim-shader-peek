@@ -1,10 +1,6 @@
 # 静态数值诊断
 
-在插件的 `setup()` 中调用一次：
-
-```lua
-require("shader-peek.diagnostics").register()
-```
+插件的 `setup()` 已自动注册此模块。
 
 在支持的 shader 文件中执行 `:ShaderPeekDiagnose`，结果写入 Neovim 的 `vim.diagnostic`；可用 `:lua vim.diagnostic.open_float()` 查看。再次执行会替换当前缓冲区的上次结果。需要安装对应文件类型的 Tree-sitter parser；无 parser 时 Neovim 会报告错误。
 

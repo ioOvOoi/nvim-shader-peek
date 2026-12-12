@@ -16,7 +16,7 @@ vim.g.shader_peek_formula = {
 
 ## 命令
 
-在 `init.lua` 的 `setup` 里调用一次 `require("shader-peek.formula").register()`。重复调用只会替换同名命令。
+插件的 `setup()` 已自动注册此模块。
 
 | 命令 | 做什么 |
 |---|---|

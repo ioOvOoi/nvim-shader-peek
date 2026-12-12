@@ -1,12 +1,6 @@
 # 参数快照、比较与恢复
 
-在自己的 `setup` 中接线一次（不需要改插件公共入口）：
-
-```lua
-require("shader-peek.snapshot").register()
--- 可选：require("shader-peek.snapshot").register({ open_quickfix = false })
--- 或在 register 前设置 vim.g.shader_peek_snap = { open_quickfix = false }
-```
+插件的 `setup()` 已自动注册此模块。如需关闭自动打开 quickfix，请在初始化前设置 `vim.g.shader_peek_snap = { open_quickfix = false }`。
 
 在 shader buffer 中：
 

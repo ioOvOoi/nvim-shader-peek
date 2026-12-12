@@ -1,11 +1,6 @@
 # Probe、Plot 与 Functions
 
-这是纯 Lua 的临时探测工具，不修改 shader 源码。先正常调用 `require('shader-peek').setup(...)`，再注册命令：
-
-```lua
-require('shader-peek').setup({})
-require('shader-peek.lab').register()
-```
+插件的 `setup()` 已自动注册此模块。
 
 ## 临时输入与预设
 
@@ -17,9 +12,9 @@ require('shader-peek.lab').register()
 
 ## 曲线、游标、扫描
 
-`:ShaderPeekLab x x*x` 绘制两条表达式；命令参数用空格分隔，表达式内部不要写空格。窗口显示同一坐标范围的叠加图和逐条曲线图；`h` / `l` 移动游标，显示每条曲线的 y 和数值斜率（有限差分），`q` 关闭。无法求值的采样被跳过，游标处错误显示 `?` 和原因。曲线使用现有表达式求值器，输入变量默认为 `x`，其他变量使用当前 Probe 输入。
+`:ShaderPeekPlot x x*x` 绘制两条表达式；命令参数用空格分隔，表达式内部不要写空格。窗口显示同一坐标范围的叠加图和逐条曲线图；`h` / `l` 移动游标，显示每条曲线的 y 和数值斜率（有限差分），`q` 关闭。无法求值的采样被跳过，游标处错误显示 `?` 和原因。曲线使用现有表达式求值器，输入变量默认为 `x`，其他变量使用当前 Probe 输入。
 
-`:ShaderPeekSweep pow(x,k) k 1 3 3` 在 `x=0.5` 时扫描 k 从 1 到 3 的三个点，列出结果、趋势和 sparkline。扫描遇到无法求值或非标量结果会报错；步数范围 2..200。`:ShaderPeekFuncs` 打开函数速查，选中一行按回车绘制示例。
+`:ShaderPeekSweep pow(x,k) k 1 3 3` 在 `x=0.5` 时扫描 k 从 1 到 3 的三个点，列出结果、趋势和 sparkline。扫描遇到无法求值或非标量结果会报错；步数范围 2..200。`:ShaderPeekFunctions` 打开函数速查，选中一行按回车绘制示例。
 
 ## 配置与 Lua 接口
 

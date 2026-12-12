@@ -326,9 +326,9 @@ describe("shader-peek lab", function()
         "ShaderPeekProbePreset",
         "ShaderPeekProbeRefresh",
         "ShaderPeekProbeRestore",
-        "ShaderPeekLab",
+        "ShaderPeekPlot",
         "ShaderPeekSweep",
-        "ShaderPeekFuncs",
+        "ShaderPeekFunctions",
       }) do
         assert.equals(2, vim.fn.exists(":" .. name), name .. " 未注册")
       end
@@ -346,7 +346,7 @@ describe("shader-peek lab", function()
 
     it("opens the lab and sweep through commands", function()
       lab.register()
-      vim.cmd("ShaderPeekLab x x*x")
+      vim.cmd("ShaderPeekPlot x x*x")
       local text = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_get_current_buf(), 0, -1, false), "\n")
       assert.is_truthy(text:find("x*x", 1, true))
       assert.is_truthy(text:find("dy/dx", 1, true))

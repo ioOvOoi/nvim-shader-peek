@@ -29,7 +29,7 @@ M.defaults = {
     },
     max_assumptions = 3,
   },
-  filetypes = { "hlsl", "glsl", "shaderlab", "gdshader" },
+  filetypes = { "hlsl", "glsl", "shaderlab", "gdshader", "wgsl" },
   color_space = "auto", -- "auto" | "linear" | "srgb"
   bar_scope = "parameters", -- "parameters" | "all"
   color_scope = "constructors", -- "constructors" | "all"
