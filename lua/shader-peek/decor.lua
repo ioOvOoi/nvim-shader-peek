@@ -44,6 +44,9 @@ function M.setup_hl(force)
   set("ShaderPeekWarn", { fg = "#e5c07b", bold = true })
   set("ShaderPeekCurve", { fg = "#61afef" })
   set("ShaderPeekDetail", { fg = "#98c379", italic = true })
+  -- M4：代入虚拟输入后的近似值（必须能一眼看出是假设值）与值域区间。
+  set("ShaderPeekProbe", { fg = "#56b6c2", bold = true })
+  set("ShaderPeekInterval", { fg = "#7f9cc0", italic = true })
   for i, color in ipairs(BAR_COLORS) do
     set("ShaderPeekBar" .. i, { fg = color })
   end
@@ -261,15 +264,19 @@ local function mark(bufnr, row, col, chunks, pos, priority)
   })
 end
 
+-- eol 优先级：eval（纯常量折叠）> probe > interval > range > color > 其它。
+-- 每行只保留排名最高的一个候选，同排名保留先入者的文本。
 local EOL_PRIORITY = {
   eval = 1,
-  range = 2,
-  color = 3,
-  vector = 4,
-  freq = 4,
-  quantize = 4,
-  array = 4,
-  scalar = 5,
+  probe = 2,
+  interval = 3,
+  range = 4,
+  color = 5,
+  vector = 6,
+  freq = 6,
+  quantize = 6,
+  array = 6,
+  scalar = 7,
 }
 
 ---集中裁决单行 eol 候选：数值越小优先级越高，同优先级保留首个候选。
@@ -286,6 +293,257 @@ local function select_eol(candidates)
     end
   end
   return best
+end
+
+-- M4 探测不代入的内建常量名（与 parse 的自由变量判定保持一致）。
+local M4_BUILTIN_CONSTS = {
+  PI = true,
+  TAU = true,
+  TWO_PI = true,
+  HALF_PI = true,
+  INV_PI = true,
+  E = true,
+  UNITY_PI = true,
+  UNITY_TWO_PI = true,
+  UNITY_HALF_PI = true,
+  UNITY_INV_PI = true,
+}
+
+---从表达式节点收集自由变量名：跳过函数名、字段（swizzle）名、env 内符号与内建常量。
+---@param node TSNode|nil
+---@param bufnr integer
+---@param env table|nil
+---@return string[] names
+local function expr_var_names(node, bufnr, env)
+  local names = {}
+  local seen = {}
+  local function add(txt)
+    if type(txt) ~= "string" or txt == "" then
+      return
+    end
+    if M4_BUILTIN_CONSTS[txt] or seen[txt] or (env and env[txt] ~= nil) then
+      return
+    end
+    seen[txt] = true
+    names[#names + 1] = txt
+  end
+  local function walk(n)
+    local t = n:type()
+    if t == "call_expression" then
+      -- 函数名不是变量，只看实参。
+      local args = n:field("arguments")[1]
+      if args then
+        for child in args:iter_children() do
+          if child:named() then
+            walk(child)
+          end
+        end
+      end
+      return
+    elseif t == "field_expression" then
+      -- 只走左侧；右侧 swizzle 字段名（.xy / .rgb）不是变量。
+      local arg = n:field("argument")[1]
+      if arg then
+        walk(arg)
+      end
+      return
+    elseif t == "identifier" then
+      add(vim.treesitter.get_node_text(n, bufnr))
+      return
+    end
+    for child in n:iter_children() do
+      if child:named() then
+        walk(child)
+      end
+    end
+  end
+  walk(node)
+  return names
+end
+
+---@param v any
+---@param precision integer
+---@return string|nil
+local function fmt_probe_value(v, precision)
+  if type(v) == "number" then
+    return fmt_num(v, precision)
+  end
+  if type(v) == "table" and #v > 0 then
+    local parts = {}
+    for _, c in ipairs(v) do
+      if type(c) ~= "number" then
+        return nil
+      end
+      parts[#parts + 1] = fmt_num(c, precision)
+    end
+    return "(" .. table.concat(parts, ", ") .. ")"
+  end
+  return nil
+end
+
+---@param names string[]
+---@param semantics table|nil
+---@return string 形如 "[uv∈0..1]"；没有可判定值域时返回 ""
+local function interval_prefix(names, semantics)
+  if type(semantics) ~= "table" or type(semantics.interval_for) ~= "function" then
+    return ""
+  end
+  local parts = {}
+  for _, name in ipairs(names) do
+    local ok, iv = pcall(semantics.interval_for, name)
+    if ok and type(iv) == "table" and type(iv.lo) == "number" and type(iv.hi) == "number" then
+      parts[#parts + 1] = ("%s∈%s..%s"):format(name, fmt_num(iv.lo, 2), fmt_num(iv.hi, 2))
+      if #parts >= 3 then
+        break
+      end
+    end
+  end
+  if #parts == 0 then
+    return ""
+  end
+  return "[" .. table.concat(parts, ", ") .. "]"
+end
+
+---M4：为单个站点推导 probe（代入虚拟输入）与 interval（值域）候选。
+---所有对 probe/eval/semantics 的调用都 pcall 包裹：模块缺席或抛错时返回 nil，
+---渲染静默退化为 M3 行为。
+---@param item ShaderPeek.Item
+---@param cfg table
+---@param bufnr integer
+---@return { probe: table|nil, interval: table|nil, assumptions: string|nil, interval_line: string|nil }|nil
+local function collect_m4(item, cfg, bufnr)
+  local feats = cfg.features or {}
+  if not feats.probe and not feats.interval then
+    return nil
+  end
+  local kind = item.kind
+  if kind ~= "expr" and kind ~= "range" and kind ~= "curve" then
+    return nil
+  end
+  local meta = item.meta or {}
+  if meta.structural then
+    return nil
+  end
+  local sp = require("shader-peek")
+  local eval_mod = sp.require_opt("shader-peek.eval")
+  if type(eval_mod) ~= "table" then
+    return nil
+  end
+  local probe = feats.probe and sp.require_opt("shader-peek.probe") or nil
+  local semantics = sp.require_opt("shader-peek.semantics")
+  local precision = cfg.precision or 4
+  local node = meta.node or item.node
+
+  -- 变量名：优先用 parse 给的 meta.vars，其次从节点自己走一遍。
+  local names = {}
+  if type(meta.vars) == "table" then
+    if vim.islist(meta.vars) then
+      for _, v in ipairs(meta.vars) do
+        if type(v) == "string" then
+          names[#names + 1] = v
+        end
+      end
+    else
+      for k, v in pairs(meta.vars) do
+        if type(k) == "string" and v ~= nil then
+          names[#names + 1] = k
+        end
+      end
+    end
+  elseif node then
+    local ok_n, derived = pcall(expr_var_names, node, bufnr, nil)
+    if ok_n and type(derived) == "table" then
+      names = derived
+    end
+  end
+
+  local env = {}
+  if type(probe) == "table" and type(probe.inputs) == "function" then
+    local ok_env, res = pcall(probe.inputs, bufnr)
+    if ok_env and type(res) == "table" then
+      env = res
+    end
+  end
+
+  -- 不含变量的表达式没有可探测的东西：常量已经在 eval 里折叠过了。
+  if #names == 0 then
+    return nil
+  end
+
+  local out = {}
+
+  if feats.probe and type(probe) == "table" and type(probe.describe) == "function" then
+    local ok_d, desc = pcall(probe.describe, names, env)
+    if ok_d and type(desc) == "string" and desc ~= "" then
+      local shown
+      if node then
+        local ok_e, res = pcall(eval_mod.eval_node_with_env, node, bufnr, env)
+        if ok_e and type(res) == "table" and res.ok then
+          shown = fmt_probe_value(res.value, precision)
+        end
+      end
+      if shown then
+        out.probe = {
+          kind = "probe",
+          text = "[" .. desc .. "] ≈" .. shown,
+          group = "ShaderPeekProbe",
+        }
+      end
+      -- 假设清单只用于展开态；条数超限时 probe.assumptions 自己返回 nil。
+      if type(probe.assumptions) == "function" then
+        local ok_a, list = pcall(probe.assumptions, names, env)
+        if ok_a and type(list) == "table" then
+          local parts = {}
+          for _, s in ipairs(list) do
+            if type(s) == "string" and s ~= "" then
+              parts[#parts + 1] = s
+            end
+          end
+          if #parts > 0 then
+            out.assumptions = table.concat(parts, ", ")
+          end
+        end
+      end
+    end
+  end
+
+  -- interval 只在 probe 没有给出确定值时使用。
+  if feats.interval
+    and out.probe == nil
+    and type(semantics) == "table"
+    and type(semantics.format_interval) == "function"
+  then
+    local iv
+    if node and type(eval_mod.eval_interval) == "function" then
+      local ok_i, res = pcall(eval_mod.eval_interval, node, bufnr, env)
+      if ok_i and type(res) == "table" and res.ok then
+        iv = res
+      end
+    end
+    if not iv and type(meta.text) == "string" and type(eval_mod.eval_text_interval) == "function" then
+      local ok_i, res = pcall(eval_mod.eval_text_interval, meta.text, env)
+      if ok_i and type(res) == "table" and res.ok then
+        iv = res
+      end
+    end
+    if type(iv) == "table" and type(iv.lo) == "number" and type(iv.hi) == "number" then
+      local ok_f, s = pcall(semantics.format_interval, iv.lo, iv.hi, precision)
+      if ok_f and type(s) == "string" and s ~= "" then
+        local prefix = interval_prefix(names, semantics)
+        out.interval = {
+          kind = "interval",
+          text = prefix ~= "" and (prefix .. " " .. s) or s,
+          group = "ShaderPeekInterval",
+        }
+        out.interval_line = s
+      end
+    end
+  end
+
+  if out.probe == nil and out.interval == nil and out.assumptions == nil then
+    return nil
+  end
+  return out
 end
 
 ---@param item ShaderPeek.Item
@@ -438,9 +696,11 @@ end
 ---收集单个站点的 inline 装饰与 eol 候选。
 ---@param item ShaderPeek.Item
 ---@param cfg table
+---@param bufnr integer
+---@param m4 table|nil collect_m4 的结果（M4 probe/interval 候选）
 ---@return { col: integer, chunks: table }[] inlines
 ---@return { kind: string, text: string, group: string }[] eols
-local function collect_item_decor(item, cfg)
+local function collect_item_decor(item, cfg, bufnr, m4)
   local sp = require("shader-peek")
   local semantics = sp.require_opt("shader-peek.semantics")
   local curve = sp.require_opt("shader-peek.curve")
@@ -484,7 +744,8 @@ local function collect_item_decor(item, cfg)
   end
 
   if feats.bar and type(item.value) == "number" and (is_bar_target(item, cfg) or meta.scale == "log") then
-    local width = math.max(1, cfg.bar_width or 8)
+    -- 默认与 swatch_width 同宽（config 默认 bar_width = 2）。
+    local width = math.max(1, cfg.bar_width or 2)
     if meta.scale == "log" then
       local res = format_log_bar(item.value, width, semantics)
       inlines[#inlines + 1] = {
@@ -565,6 +826,17 @@ local function collect_item_decor(item, cfg)
           group = "ShaderPeekHint",
         }
       end
+    end
+  end
+
+  -- M4：probe（代入虚拟输入）> interval（值域）。优先级由 select_eol 统一裁决，
+  -- 这里只负责挂候选：常量折叠（eval）仍排第一位。
+  if m4 then
+    if m4.probe then
+      eols[#eols + 1] = m4.probe
+    end
+    if m4.interval then
+      eols[#eols + 1] = m4.interval
     end
   end
 
@@ -693,7 +965,7 @@ end
 ---@param item ShaderPeek.Item
 ---@param cfg table
 ---@return table[] virt_lines
-local function collect_expanded_lines(item, cfg)
+local function collect_expanded_lines(item, cfg, m4)
   local sp = require("shader-peek")
   local semantics = sp.require_opt("shader-peek.semantics")
   local curve = sp.require_opt("shader-peek.curve")
@@ -813,6 +1085,16 @@ local function collect_expanded_lines(item, cfg)
     vlines[#vlines + 1] = { { ("  同值出现: ×%d"):format(meta.same_count), "ShaderPeekHint" } }
   end
 
+  -- M4 展开态：假设清单与值域，缺内容则跳过该行。
+  if type(m4) == "table" then
+    if type(m4.assumptions) == "string" and m4.assumptions ~= "" then
+      vlines[#vlines + 1] = { { "  假设: " .. m4.assumptions, "ShaderPeekProbe" } }
+    end
+    if type(m4.interval_line) == "string" and m4.interval_line ~= "" then
+      vlines[#vlines + 1] = { { "  值域: " .. m4.interval_line, "ShaderPeekInterval" } }
+    end
+  end
+
   return vlines
 end
 
@@ -897,10 +1179,15 @@ function M.render(bufnr, first, last)
           item.meta.same_count = cnt
         end
       end
-      local ok_item, inlines, eols = pcall(collect_item_decor, item, cfg)
+      -- M4 探测整体 pcall：probe/eval/semantics 任一缺席或抛错都退化为 M3 行为。
+      local ok_m4, m4 = pcall(collect_m4, item, cfg, bufnr)
+      if not ok_m4 or type(m4) ~= "table" then
+        m4 = nil
+      end
+      local ok_item, inlines, eols = pcall(collect_item_decor, item, cfg, bufnr, m4)
       local vlines = {}
       if expanded_rows[row] then
-        local ok_exp, exp = pcall(collect_expanded_lines, item, cfg)
+        local ok_exp, exp = pcall(collect_expanded_lines, item, cfg, m4)
         if ok_exp and type(exp) == "table" then
           vlines = exp
         end
