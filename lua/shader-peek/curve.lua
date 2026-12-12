@@ -228,4 +228,33 @@ function M.cosine_palette(a, b, c, d, count)
   return out
 end
 
+---多条曲线共用坐标轴；owners 按字符列记录涉及的曲线编号。
+function M.braille_multi(series, min_y, max_y, cols, rows)
+  local grid, owners = {}, {}
+  for r = 0, rows - 1 do
+    grid[r] = {}
+    for c = 0, cols - 1 do grid[r][c] = 0 end
+  end
+  for c = 0, cols - 1 do owners[c] = {} end
+  for index, line in ipairs(series) do
+    for ix = 0, cols * 2 - 1 do
+      local y = line.ys[ix + 1]
+      if type(y) == "number" and y == y and y ~= math.huge and y ~= -math.huge then
+        local py = math.floor((max_y - y) / (max_y - min_y) * (rows * 4 - 1) + 0.5)
+        py = math.max(0, math.min(rows * 4 - 1, py))
+        local r, c = math.floor(py / 4), math.floor(ix / 2)
+        grid[r][c] = bit.bor(grid[r][c], BRAILLE_DOTS[ix % 2][py % 4])
+        owners[c][index] = true
+      end
+    end
+  end
+  local out = {}
+  for r = 0, rows - 1 do
+    local chars = {}
+    for c = 0, cols - 1 do chars[#chars + 1] = encode_braille(grid[r][c]) end
+    out[#out + 1] = table.concat(chars)
+  end
+  return out, owners
+end
+
 return M
