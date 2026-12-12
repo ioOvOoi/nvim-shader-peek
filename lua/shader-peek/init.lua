@@ -121,7 +121,7 @@ function M.ns()
 end
 
 ---feature 名白名单，供命令补全与 :ShaderPeekToggle 校验。
-M.features = { "swatch", "bar", "eval", "adjust", "float", "curve", "refactor" }
+M.features = { "swatch", "bar", "eval", "adjust", "float", "curve", "refactor", "probe", "interval" }
 
 ---当前 buffer 是否受本插件管理（filetype 命中且至少一个装饰/调节 feature 开）。
 ---@param bufnr integer|nil

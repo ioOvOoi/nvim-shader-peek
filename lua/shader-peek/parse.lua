@@ -801,6 +801,185 @@ local function is_direction_name(name)
     or name == "dir" or name:match("_dir$")
 end
 
+---M4：单次 scan 最多产出的未解析表达式 item 数（超出只降级，不报错）。
+local MAX_UNRESOLVED = 200
+
+---M4：允许产出的值表达式节点类型（契约 7.1 第 3 条）。
+local UNRESOLVED_EXPR_TYPES = {
+  call_expression = true,
+  binary_expression = true,
+  parenthesized_expression = true,
+  unary_expression = true,
+  conditional_expression = true,
+  cast_expression = true,
+}
+
+---收集表达式里的自由标识符（M4 用，已排序去重）。
+---跳过：函数名、field_expression 的字段名（swizzle/字段）、类型名、
+---内建常量、preproc_arg 内的宏名、env 里已知的符号。
+---@return string[]
+local function collect_free_vars(node, bufnr, env)
+  local seen = {}
+
+  local function walk(n)
+    local t = n:type()
+    if t == "comment" or t == "preproc_arg" or t == "preproc_def" then
+      return
+    elseif t == "identifier" then
+      local name = vim.treesitter.get_node_text(n, bufnr)
+      if not BUILTIN_FREE_CONSTS[name] and not (env and env[name]) then
+        seen[name] = true
+      end
+      return
+    elseif t == "call_expression" then
+      -- 跳过函数名，只走实参
+      local args = n:field("arguments")[1]
+      if args then
+        walk(args)
+      end
+      return
+    elseif t == "field_expression" then
+      -- 跳过字段名（swizzle），只走被访问的对象
+      local arg = n:field("argument")[1]
+      if arg then
+        walk(arg)
+      end
+      return
+    elseif t == "cast_expression" then
+      -- 跳过类型名，只走被转换的值
+      local typ = n:field("type")[1]
+      for child in n:iter_children() do
+        if child:named() and not (typ and child:equal(typ)) then
+          walk(child)
+        end
+      end
+      return
+    end
+    for child in n:iter_children() do
+      if child:named() then
+        walk(child)
+      end
+    end
+  end
+
+  walk(node)
+  local vars = {}
+  for name in pairs(seen) do
+    table.insert(vars, name)
+  end
+  table.sort(vars)
+  return vars
+end
+
+---行区间是否已被其它 item 覆盖（契约 7.1：已被其它 item 覆盖的行区间不再产出）。
+---这里只统计「主 item」（structural / macro / range / curve）：纯常量 item
+---（scalar / 折叠后的 expr）不代表该行已有 M4 语义，不应抹掉同行的未解析表达式。
+---@return table[]
+local function build_primary_spans(items)
+  local spans = {}
+  for _, it in ipairs(items) do
+    local meta = it.meta or {}
+    if it.kind == "macro" or it.kind == "range" or it.kind == "curve" or meta.structural then
+      table.insert(spans, {
+        sr = it.row,
+        sc = it.col_start or 0,
+        er = it.end_row or it.row,
+        ec = it.col_end or it.col_start or 0,
+      })
+    end
+  end
+  return spans
+end
+
+---节点是否完整包含一个主 item 的区间。
+local function contains_span(sr, sc, er, ec, spans)
+  for _, span in ipairs(spans) do
+    if pos_le(sr, sc, span.sr, span.sc) and pos_le(span.er, span.ec, er, ec) then
+      return true
+    end
+  end
+  return false
+end
+
+---M4 接线：把 eval 失败的值表达式收成「未解析表达式」item。
+---前置条件见 docs/CONTRACT.md 7.1。
+local function collect_unresolved_exprs(bufnr, root, start_row, stop_row, items, env_at, claimed)
+  local values = config.values or config.defaults or {}
+  local features = values.features or {}
+  if not features.probe and not features.interval then
+    return
+  end
+
+  local budget = MAX_UNRESOLVED
+  for _, it in ipairs(items) do
+    if it.meta and it.meta.unresolved then
+      budget = budget - 1
+    end
+  end
+  if budget <= 0 then
+    return
+  end
+
+  local eff_stop = (stop_row == nil or stop_row < 0) and math.huge or stop_row
+  local primary_spans = build_primary_spans(items)
+
+  local function walk(node)
+    if budget <= 0 then
+      return
+    end
+    local sr, sc, er, ec = node:range()
+    if sr >= eff_stop then
+      return
+    end
+    if er >= start_row then
+      local optype = node:type()
+      if UNRESOLVED_EXPR_TYPES[optype] then
+        if is_claimed(claimed, sr, sc, er, ec) or contains_span(sr, sc, er, ec, primary_spans) then
+          -- 已完全被其它 item 覆盖，或包住了一个主 item（range/curve/...）；
+          -- 两种情况下都不再重复产出。
+          return
+        end
+        local env = env_at(node)
+        local res = eval.eval_node_with_env(node, bufnr, env)
+        if not res.ok then
+          local text = vim.treesitter.get_node_text(node, bufnr)
+          if #text <= 200 then
+            local vars = collect_free_vars(node, bufnr, env)
+            local nvars = #vars
+            if nvars >= 1 and nvars <= 6 then
+              table.insert(items, {
+                kind = "expr",
+                row = sr,
+                col_start = sc,
+                end_row = er,
+                col_end = ec,
+                value = nil,
+                meta = {
+                  unresolved = true,
+                  text = text,
+                  vars = vars,
+                  node_type = optype,
+                },
+              })
+              claim(claimed, sr, sc, er, ec)
+              budget = budget - 1
+              -- 嵌套去重：只保留最外层未解析表达式
+              return
+            end
+          end
+        end
+      end
+    end
+    for child in node:iter_children() do
+      if child:named() then
+        walk(child)
+      end
+    end
+  end
+
+  walk(root)
+end
+
 local function collect_shader_lang(bufnr, root, query, start_row, stop_row, items, env_at, project_units)
   local captures = {}
   local seen_ids = {}
@@ -1297,6 +1476,8 @@ local function collect_shader_lang(bufnr, root, query, start_row, stop_row, item
       end
     end
   end
+
+  collect_unresolved_exprs(bufnr, root, start_row, stop_row, items, env_at, claimed)
 end
 
 local function parse_color_default_components(color_node, bufnr)
