@@ -165,3 +165,79 @@ keymaps = {
 - `init.lua` & `plugin/shader-peek.lua`：
   - 注册命令：`:ShaderPeekToggle`, `:ShaderPeekHealth`, `:ShaderPeekDiff`, `:ShaderPeekLedger`, `:ShaderPeekInclude`, `:ShaderPeekExtract`。
   - 按 `config.features` 和 `config.keymaps` 在 `rebind(bufnr)` 中正确 bind/unbind 新增键位（`<leader>s<CR>`, `<leader>sf`, `]s`/`[s`, `<leader>sd`, `<leader>s1..4`），不污染非 shader buffer。
+
+---
+
+## 6. M4：虚拟输入探测与值域推导（probe / interval）
+
+目标：含运行期变量的表达式不再一律放弃，而是分两级给出可核对的近似结果。**任何猜出来的数字都必须显式标注假设**，绝不静默替代常量折叠。
+
+### 6.1 config 键（已写入 `config.lua`）
+
+```lua
+features = { probe = true, interval = true }
+probe = {
+  values = {                     -- 名称 → 数字或数字数组（向量按分量取用）
+    uv = { 0.5, 0.5, 0, 0 }, uv0 = { 0.5, 0.5, 0, 0 },
+    texcoord = { 0.5, 0.5, 0, 0 }, time = 0, _Time = { 0, 1, 2, 3 },
+  },
+  max_assumptions = 3,           -- 假设条数超过此值则整体放弃探测
+}
+bar_width = 2                    -- 与 swatch_width 同宽
+```
+
+### 6.2 `probe.lua`（新模块，Worker A 所有）
+
+- `M.inputs(bufnr) -> table<string, number|number[]>`：探测输入。合并顺序 `config.probe.values` → 同文件 `#define` / `static const` 常量（走 eval 环境，不在此表）→ Unity `Properties` 默认值（仅当 `vim.bo[bufnr].filetype == "shaderlab"` 且 `shaderlab` 解析器可用）。名称匹配区分大小写，只做精确匹配；不做前缀猜测。
+- `M.properties_defaults(bufnr) -> table<string, number|number[]>`：解析 `properties_block` 的 `property_declaration`：`Color` → `{r,g,b,a}`（4 个 `number_literal`），`Range/Float/Int/Vector` → number 或数组；解析失败跳过该条，不抛错。
+- `M.assumptions(names, inputs) -> string[]|nil`：生成形如 `"uv=(0.5,0.5,0,0)"` 的列表；条数 > `max_assumptions` 时返回 nil（放弃探测）。
+- `M.describe(names, inputs) -> string|nil`：`"uv=0.5, nDotL=0.5"`，供 eol 前缀使用。
+- 约束：`M.*` 全部纯函数、无副作用、可 headless 测试；不 `nvim_set_hl`、不写 buffer。
+
+### 6.3 `eval.lua` 扩展（Worker A 所有）
+
+- `M.eval_node_with_env(node, bufnr, env)` 保持签名。`env` 的值允许 `number` 或 `number[]`；数组遇到 swizzle（`.xy` / `.rgb`）按分量取用，遇到整体使用（如 `length(uv)`）则要求全部为 number，否则返回 `err`。
+- 新增 `M.eval_interval(node, bufnr, env) -> { ok, lo, hi, exact, reason }`：标量区间推导。`exact == true` 表示 `lo == hi` 且每一步都来自确定值。
+- 新增 `M.eval_text_interval(str, env) -> 同上`。
+- 规则：区间推导失败返回 `ok = false` + `reason`；**不允许**用 `0` 或 `0.5` 填充未知项。
+- 现有 `M.eval_node`、`M.eval_text`、`M.sample_1d` 行为不变（向后兼容），M1–M3 测试必须继续通过。
+
+### 6.4 `semantics.lua` 扩展（Worker A 所有）
+
+- `M.interval_for(name) -> {lo, hi}|nil`：标识符值域。
+  - `uv` / `uv0` / `uv1` / `texcoord*` → `{0, 1}`
+  - `nDotL` / `NdotL` / `ndotl` / `*NDotL*` → `{-1, 1}`
+  - `*Mask` / `*mask` → `{0, 1}`
+  - 其余 → nil（不猜）
+- `M.interval_unary(fn_name, iv) -> {lo,hi}|nil`：
+  - `saturate` / `clamp(x,0,1)` → 与 `[0,1]` 求交
+  - `step` → `{0, 1}`；`frac` → `{0, 1}`；`abs` → `{0, max(|lo|,|hi|)}`
+  - `sin` / `cos` → `{-1, 1}`；`smoothstep` → `{0, 1}`
+  - `exp` / `log` / `pow`：单调可判时按端点推导，否则 nil
+- `M.interval_binary(op, a, b) -> {lo,hi}|nil`：四则运算区间算术；除数为含 0 区间时返回 nil。
+- `M.format_interval(lo, hi, precision) -> string`：`"∈ [0.20, 0.80]"`；`lo == hi` 时返回 `"= 0.50"`。
+
+### 6.5 `decor.lua` 渲染约定（Worker B 所有）
+
+- eol 优先级（每行最多 1 个，沿用既有机制）：`eval`（纯常量折叠）> `probe` > `interval` > `range` > `color`。
+- `probe` 文本：`"[uv=0.5, nDotL=0.5] ≈0.3542"`，hl 组 `ShaderPeekProbe`。
+  - 仅当 `feats.probe` 为真、表达式含变量、且 `probe.describe` 返回非 nil 时渲染。
+  - 代入后的求值必须用 `eval_node_with_env`，`env = probe.inputs(bufnr)`。
+- `interval` 文本：`"[uv∈0..1] ∈ [0.10, 0.90]"`，hl 组 `ShaderPeekInterval`。
+  - 仅当 `feats.interval` 为真、probe 未给出确定值时渲染。
+- `M.setup_hl(force)` 必须注册 `ShaderPeekProbe` / `ShaderPeekInterval`，并在 `force` 时随 `quant_cache` 一起重建。
+- 展开态（`<leader>s<CR>`）追加两行 `virt_lines`：`假设: uv=(0.5,0.5,0,0)` 与 `值域: ∈ [0.10, 0.90]`（无对应内容则跳过该行）。
+- `features.probe = false` 且 `features.interval = false` 时，渲染结果必须与 M3 完全一致（回归基线）。
+
+### 6.6 测试与验收
+
+- Worker A：`tests/probe_spec.lua`。覆盖：区间算术（含除零）、`saturate`/`step`/`frac`/`abs`/`sin`、`interval_for` 名称规则、Unity `Properties` 默认值解析、`max_assumptions` 截断、未声明变量 → `ok=false`。
+- Worker B：`tests/ui_probe_spec.lua`。覆盖：probe eol 文本与 hl 组、interval eol 文本、优先级（常量 > probe > interval）、两开关全关时与 M3 一致、展开态两行。
+- 合并后必须跑 `nvim --headless -u tests/minimal_init.lua -c "PlenaryBustedDirectory tests/ {minimal_init='tests/minimal_init.lua'}"`，全部通过（当前基线 81/81）。
+- 真实验收：`A:/Workspace/L01_Builtin/Assets/Art/L01_RampTexOutLine.shader` 的 `lerp(lambertRGB, rampRGB, _RampBlend)` 一行应出现 probe 或 interval 注解（`_RampBlend` 默认值 1 来自 `Properties`），且每行仍最多 1 个 eol。
+
+### 6.7 禁止事项
+
+- 不得为未知标识符编造数值（`assume = 0.5` 一类全局猜测禁止）。
+- 不得改动 `lua/shader-peek/{refactor,ledger,include,curve}.lua`、`ftdetect/`、`queries/`。
+- 不得 `git add` / `commit` / `push`，由主 Agent 统一合并。

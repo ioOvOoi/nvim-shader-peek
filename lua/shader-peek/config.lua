@@ -10,9 +10,25 @@ M.defaults = {
     float = true,
     curve = true,
     refactor = true,
+    -- 代入探测输入（uv/time/Properties 默认值）后求值，行尾显示 `[uv=0.5] ≈x`。
+    probe = true,
+    -- 只推导值域，行尾显示 `∈ [0.20, 0.80]`。
+    interval = true,
   },
   units = {},
   unit_file = ".shader-peek.toml",
+  -- 虚拟输入探测：把「名字 → 值」代入含变量的表达式。只代入显式声明的名字，
+  -- 其余标识符保持未求值（不猜），超过 max_assumptions 条假设则整体放弃探测。
+  probe = {
+    values = {
+      uv = { 0.5, 0.5, 0, 0 },
+      uv0 = { 0.5, 0.5, 0, 0 },
+      texcoord = { 0.5, 0.5, 0, 0 },
+      time = 0,
+      _Time = { 0, 1, 2, 3 },
+    },
+    max_assumptions = 3,
+  },
   filetypes = { "hlsl", "glsl", "shaderlab", "gdshader" },
   color_space = "auto", -- "auto" | "linear" | "srgb"
   bar_scope = "parameters", -- "parameters" | "all"
@@ -20,7 +36,8 @@ M.defaults = {
   precision = 4,
   debounce_ms = 120,
   swatch_width = 2,
-  bar_width = 8,
+  -- 标量条宽度。默认与色块同宽（swatch_width = 2），避免长条干扰阅读。
+  bar_width = 2,
   keymaps = {
     enable = true,
     adjust_next = "<C-a>",
@@ -52,7 +69,7 @@ local function collect_unknown_keys(opts, schema, prefix, out)
       local default_val = schema[k]
       if default_val == nil then
         table.insert(out, full_key)
-      elseif full_key ~= "units" and type(v) == "table" and type(default_val) == "table" and not vim.islist(default_val) then
+      elseif full_key ~= "units" and full_key ~= "probe.values" and type(v) == "table" and type(default_val) == "table" and not vim.islist(default_val) then
         collect_unknown_keys(v, default_val, full_key, out)
       end
     end
