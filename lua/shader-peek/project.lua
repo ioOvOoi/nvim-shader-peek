@@ -165,6 +165,10 @@ local function resolve(index, from, target)
   end
 end
 
+function M.include_target(path)
+  return resolve(M.build(), normalize(vim.api.nvim_buf_get_name(0)), path)
+end
+
 function M.build(opts)
   local cfg = M.config(opts)
   local root = normalize(cfg.root or M.project_root(vim.api.nvim_buf_get_name(0)))

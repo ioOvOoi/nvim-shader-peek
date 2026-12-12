@@ -87,6 +87,7 @@ require("shader-peek").setup({
     enable = true,
     adjust_next = "<C-a>",
     adjust_prev = "<C-x>",
+    action = "<C-CR>",
     float_open = "<leader>ss",
     expand_line = "<leader>s<CR>",
     flip_polarity = "<leader>sf",
@@ -129,6 +130,8 @@ scale = "log"
 `probe.max_assumptions` 限制一条表达式最多代入几个假设，超过就整体放弃。`<leader>s<CR>` 展开后可以看到完整的「假设:」与「值域:」两行。
 
 ## 原生工具
+
+普通模式下把光标放在颜色或数值声明上按 `Ctrl+Enter` 调节，`Enter` 应用，`Esc` 取消。函数表达式可分步查看，含独立变量 `x` 的函数可绘图。其他位置可打开面板。只绑定 shader 缓冲区，遇到已有映射会跳过。若终端把组合键当作回车，可将 `keymaps.action` 改为 `"<localleader>s"`，设为 `false` 可禁用。
 
 调用 `setup()` 后运行 `:ShaderPeekPanel` 选择无需必填参数的命令。下表每条命令都要加 `:ShaderPeek` 前缀，例如 `:ShaderPeekPlot x x*x`。全部使用字符和文本，无需图片协议。
 

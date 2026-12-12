@@ -124,15 +124,22 @@ local function resolve(buf, row, col, color_only)
       end
     end
   end
-  assert(best, "shader-peek.tune: 当前行没有可编辑的字面量")
   return best
+end
+
+function M.cursor_kind()
+  local pos = vim.api.nvim_win_get_cursor(0)
+  local item = resolve(vim.api.nvim_get_current_buf(), pos[1] - 1, pos[2], false)
+  if not item then return end
+  if type(item.value) ~= 'table' then return 'scalar' end
+  return item.meta.width == 2 and 'vector' or 'color'
 end
 
 local function session(opts, color_only)
   local buf = vim.api.nvim_get_current_buf()
   local pos = vim.api.nvim_win_get_cursor(0)
   local row = pos[1] - 1
-  local item = resolve(buf, row, pos[2], color_only)
+  local item = assert(resolve(buf, row, pos[2], color_only), "shader-peek.tune: 当前行没有可编辑的字面量")
   local comps = item.meta.components
   local values = {}
   for i, c in ipairs(comps) do

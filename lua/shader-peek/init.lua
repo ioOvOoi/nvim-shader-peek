@@ -21,6 +21,7 @@ local FALLBACK_DEFAULTS = {
     enable = true,
     adjust_next = "<C-a>",
     adjust_prev = "<C-x>",
+    action = "<C-CR>",
     float_open = "<leader>ss",
     expand_line = "<leader>s<CR>",
     flip_polarity = "<leader>sf",
@@ -207,6 +208,7 @@ function M.rebind(bufnr)
   else
     float.unbind(bufnr)
   end
+  require("shader-peek.action").bind(bufnr, M.config.keymaps.enable and M.config.keymaps.action)
 end
 
 -- 每个 buffer 一个 timer；partial 与 full 合并时以 full 优先。
@@ -415,8 +417,11 @@ function M.setup(opts)
 
   vim.api.nvim_create_autocmd("FileType", {
     group = aug,
-    pattern = M.config.filetypes,
     callback = function(args)
+      if not vim.tbl_contains(M.config.filetypes, vim.bo[args.buf].filetype) then
+        require("shader-peek.action").bind(args.buf, false)
+        return
+      end
       M.attach(args.buf, true)
     end,
   })
@@ -478,6 +483,7 @@ function M.setup(opts)
         M._timers[args.buf] = nil
       end
       M._attached[args.buf] = nil
+      require("shader-peek.action").forget(args.buf)
       M._rendered[args.buf] = nil
       M._expanded[args.buf] = nil
       local ledger = require_opt("shader-peek.ledger")

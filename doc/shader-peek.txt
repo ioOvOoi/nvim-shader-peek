@@ -84,6 +84,7 @@
 
 命令：
                                                          *:ShaderPeekPanel*
+  普通模式 <C-CR> 打开上下文工具。keymaps.action 可改键或设为 false。
   :ShaderPeekPanel  选择可直接运行的工具。以下各项都加 :ShaderPeek 前缀。
   Params [关键词] / Watch
       搜索参数、跳转与收藏

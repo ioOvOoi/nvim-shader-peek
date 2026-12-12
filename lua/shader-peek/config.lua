@@ -42,6 +42,7 @@ M.defaults = {
     enable = true,
     adjust_next = "<C-a>",
     adjust_prev = "<C-x>",
+    action = "<C-CR>",
     float_open = "<leader>ss",
     expand_line = "<leader>s<CR>",
     flip_polarity = "<leader>sf",
