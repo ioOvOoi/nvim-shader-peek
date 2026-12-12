@@ -442,6 +442,30 @@ local function collect_symbols(bufnr, root)
   return env_at
 end
 
+local symbol_cache = {}
+
+local function cached_symbols(bufnr, tree)
+  local tick = vim.api.nvim_buf_get_changedtick(bufnr)
+  local cached = symbol_cache[bufnr]
+  if not cached then
+    vim.api.nvim_create_autocmd("BufWipeout", {
+      buffer = bufnr,
+      once = true,
+      callback = function() symbol_cache[bufnr] = nil end,
+    })
+  end
+  if not cached or cached.tick ~= tick then
+    cached = { tick = tick, trees = {} }
+    symbol_cache[bufnr] = cached
+  end
+  for _, entry in ipairs(cached.trees) do
+    if entry.tree == tree then return entry.env end
+  end
+  local env = collect_symbols(bufnr, tree:root())
+  cached.trees[#cached.trees + 1] = { tree = tree, env = env }
+  return env
+end
+
 local BUILTIN_FREE_CONSTS = {
   PI = true,
   TAU = true,
@@ -1638,7 +1662,11 @@ function M.scan(bufnr, first_row, last_row)
   if not parser then
     return {}
   end
-  parser:parse(true)
+  if ft == "shaderlab" then
+    parser:parse(true)
+  else
+    parser:parse()
+  end
 
   local line_count = vim.api.nvim_buf_line_count(bufnr)
   local start_row = first_row and math.max(0, first_row - 1) or 0
@@ -1663,7 +1691,7 @@ function M.scan(bufnr, first_row, last_row)
         local root = tree:root()
         local tr_sr, _, tr_er, _ = root:range()
         if tr_er >= start_row and tr_sr < effective_stop then
-          local env_at = collect_symbols(bufnr, root)
+          local env_at = cached_symbols(bufnr, tree)
           collect_shader_lang(bufnr, root, hl_query, start_row, stop_row, items, env_at, project_units)
         end
       end
@@ -1673,7 +1701,7 @@ function M.scan(bufnr, first_row, last_row)
     if query then
       for _, tree in ipairs(parser:trees()) do
         local root = tree:root()
-        local env_at = collect_symbols(bufnr, root)
+        local env_at = cached_symbols(bufnr, tree)
         collect_shader_lang(bufnr, root, query, start_row, stop_row, items, env_at, project_units)
       end
     end
