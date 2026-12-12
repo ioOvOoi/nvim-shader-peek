@@ -215,12 +215,12 @@ bar_width = 2                    -- 与 swatch_width 同宽
   - `sin` / `cos` → `{-1, 1}`；`smoothstep` → `{0, 1}`
   - `exp` / `log` / `pow`：单调可判时按端点推导，否则 nil
 - `M.interval_binary(op, a, b) -> {lo,hi}|nil`：四则运算区间算术；除数为含 0 区间时返回 nil。
-- `M.format_interval(lo, hi, precision) -> string`：`"∈ [0.20, 0.80]"`；`lo == hi` 时返回 `"= 0.50"`。
+- `M.format_interval(lo, hi, precision, trim) -> string`：`"∈ [0.20, 0.80]"`；`lo == hi` 时返回 `"= 0.50"`；`trim == true` 时去掉小数尾零。
 
 ### 6.5 `decor.lua` 渲染约定（Worker B 所有）
 
 - eol 优先级（每行最多 1 个，沿用既有机制）：`eval`（纯常量折叠）> `probe` > `interval` > `range` > `color`。
-- `probe` 文本：`"[uv=0.5, nDotL=0.5] ≈0.3542"`，hl 组 `ShaderPeekProbe`。
+- `probe` 文本：`"[uv=0.5, nDotL=0.5] ≈0.3542"`（若同时可推导出非退化值域且 `feats.interval` 为真，同一条 eol 末尾附 `" ∈ [-1, 1]"`），hl 组 `ShaderPeekProbe`。
   - 仅当 `feats.probe` 为真、表达式含变量、且 `probe.describe` 返回非 nil 时渲染。
   - 代入后的求值必须用 `eval_node_with_env`，`env = probe.inputs(bufnr)`。
 - `interval` 文本：`"[uv∈0..1] ∈ [0.10, 0.90]"`，hl 组 `ShaderPeekInterval`。

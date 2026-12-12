@@ -410,8 +410,9 @@ end
 ---@param item ShaderPeek.Item
 ---@param cfg table
 ---@param bufnr integer
+---@param cached_env table|nil 已在 render 层按 buffer 缓存好的 probe 输入；nil 时回退单次查询
 ---@return { probe: table|nil, interval: table|nil, assumptions: string|nil, interval_line: string|nil }|nil
-local function collect_m4(item, cfg, bufnr)
+local function collect_m4(item, cfg, bufnr, cached_env)
   local feats = cfg.features or {}
   if not feats.probe and not feats.interval then
     return nil
@@ -458,7 +459,9 @@ local function collect_m4(item, cfg, bufnr)
   end
 
   local env = {}
-  if type(probe) == "table" and type(probe.inputs) == "function" then
+  if type(cached_env) == "table" then
+    env = cached_env
+  elseif type(probe) == "table" and type(probe.inputs) == "function" then
     local ok_env, res = pcall(probe.inputs, bufnr)
     if ok_env and type(res) == "table" then
       env = res
@@ -495,6 +498,39 @@ local function collect_m4(item, cfg, bufnr)
 
   local out = {}
 
+  -- 值域必须只用「名字规则」推导，不能带入探测值：带入会把区间压成一个点，
+  -- 例如 uv=0.5 时 `uv.x * 2.0 - 1.0` 会得到 [0,0] 而不是真实的 [-1,1]。
+  local function compute_interval()
+    if not feats.interval then
+      return nil
+    end
+    if type(semantics) ~= "table" or type(semantics.format_interval) ~= "function" then
+      return nil
+    end
+    local iv
+    if node and type(eval_mod.eval_interval) == "function" then
+      local ok_i, res = pcall(eval_mod.eval_interval, node, bufnr, {})
+      if ok_i and type(res) == "table" and res.ok then
+        iv = res
+      end
+    end
+    if
+      not iv
+      and type(meta.text) == "string"
+      and meta.text ~= ""
+      and type(eval_mod.eval_text_interval) == "function"
+    then
+      local ok_i, res = pcall(eval_mod.eval_text_interval, meta.text, {})
+      if ok_i and type(res) == "table" and res.ok then
+        iv = res
+      end
+    end
+    if type(iv) == "table" and type(iv.lo) == "number" and type(iv.hi) == "number" then
+      return iv
+    end
+    return nil
+  end
+
   if feats.probe and #probe_names > 0 and type(probe) == "table" and type(probe.describe) == "function" then
     local ok_d, desc = pcall(probe.describe, probe_names, env)
     if ok_d and type(desc) == "string" and desc ~= "" then
@@ -513,9 +549,19 @@ local function collect_m4(item, cfg, bufnr)
         end
       end
       if shown then
+        -- 探测值是单点，值域是区间：两者都拿到时合并成一条，避免第二个 eol。
+        local suffix = ""
+        local iv = compute_interval()
+        if type(iv) == "table" and iv.hi - iv.lo > 1e-6 then
+          local ok_f, s = pcall(semantics.format_interval, iv.lo, iv.hi, precision, true)
+          if ok_f and type(s) == "string" and s ~= "" then
+            suffix = " " .. s
+            out.interval_line = s
+          end
+        end
         out.probe = {
           kind = "probe",
-          text = "[" .. desc .. "] ≈" .. shown,
+          text = "[" .. desc .. "] ≈" .. shown .. suffix,
           group = "ShaderPeekProbe",
         }
         -- 假设清单只用于展开态；条数超限时 probe.assumptions 自己返回 nil。
@@ -537,27 +583,15 @@ local function collect_m4(item, cfg, bufnr)
     end
   end
 
-  -- interval 只在 probe 没有给出确定值时使用。
+  -- interval 只在 probe 没有给出确定值时单独渲染为一条 eol。
   if feats.interval
     and out.probe == nil
     and type(semantics) == "table"
     and type(semantics.format_interval) == "function"
   then
-    local iv
-    if node and type(eval_mod.eval_interval) == "function" then
-      local ok_i, res = pcall(eval_mod.eval_interval, node, bufnr, env)
-      if ok_i and type(res) == "table" and res.ok then
-        iv = res
-      end
-    end
-    if not iv and type(meta.text) == "string" and meta.text ~= "" and type(eval_mod.eval_text_interval) == "function" then
-      local ok_i, res = pcall(eval_mod.eval_text_interval, meta.text, env)
-      if ok_i and type(res) == "table" and res.ok then
-        iv = res
-      end
-    end
-    if type(iv) == "table" and type(iv.lo) == "number" and type(iv.hi) == "number" then
-      local ok_f, s = pcall(semantics.format_interval, iv.lo, iv.hi, precision)
+    local iv = compute_interval()
+    if type(iv) == "table" then
+      local ok_f, s = pcall(semantics.format_interval, iv.lo, iv.hi, precision, true)
       if ok_f and type(s) == "string" and s ~= "" then
         local prefix = interval_prefix(names, semantics)
         out.interval = {
@@ -1196,6 +1230,20 @@ function M.render(bufnr, first, last)
     end
   end
 
+  -- M4：每次 render 只解析一次 probe.inputs(bufnr)（内部会读 shaderlab Properties），
+  -- 避免每个 item 重复扫描整棵 treesitter 树。
+  local probe_env
+  if cfg.features and cfg.features.probe then
+    probe_env = {}
+    local probe_mod = sp.require_opt("shader-peek.probe")
+    if type(probe_mod) == "table" and type(probe_mod.inputs) == "function" then
+      local ok_p, res_p = pcall(probe_mod.inputs, bufnr)
+      if ok_p and type(res_p) == "table" then
+        probe_env = res_p
+      end
+    end
+  end
+
   local expanded_rows = (sp._expanded and sp._expanded[bufnr]) or {}
   local max_marks = (cfg.limits and cfg.limits.max_marks) or 2000
   local row_buckets = {}
@@ -1210,7 +1258,7 @@ function M.render(bufnr, first, last)
         end
       end
       -- M4 探测整体 pcall：probe/eval/semantics 任一缺席或抛错都退化为 M3 行为。
-      local ok_m4, m4 = pcall(collect_m4, item, cfg, bufnr)
+      local ok_m4, m4 = pcall(collect_m4, item, cfg, bufnr, probe_env)
       if not ok_m4 or type(m4) ~= "table" then
         m4 = nil
       end

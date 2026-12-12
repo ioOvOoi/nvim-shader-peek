@@ -335,8 +335,8 @@ describe("shader-peek M4 probe/interval 渲染", function()
     sp.render_now(buf, "full")
 
     local eol = decorations(buf)
-    eq("  [uv=0.5, nDotL=0.5] ≈0.3542", eol[0].text)
-    assert.is_nil(eol[0].text:find("∈", 1, true))
+    eq("ShaderPeekProbe", eol[0].group)
+    eq("  [uv=0.5, nDotL=0.5] ≈0.3542 ∈ [0.10, 0.90]", eol[0].text)
   end)
 
   it("两开关全关时与 M3 完全一致，且不再调用探测", function()
@@ -436,7 +436,10 @@ describe("shader-peek M4 probe/interval 渲染", function()
       return out
     end
 
-    eq({ "  假设: uv=(0.5,0.5,0,0), nDotL=0.5" }, lines_at(0))
+    eq({
+      "  假设: uv=(0.5,0.5,0,0), nDotL=0.5",
+      "  值域: ∈ [0.10, 0.60]",
+    }, lines_at(0))
     eq({ "  值域: ∈ [0.10, 0.60]" }, lines_at(1))
   end)
 

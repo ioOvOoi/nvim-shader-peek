@@ -224,7 +224,7 @@ describe("shader-peek M4 真实集成（decor + probe + eval + semantics）", fu
     assert.is_truthy(entry)
     eq(1, counts[target_row])
     eq("ShaderPeekInterval", entry.group)
-    eq("  [uv∈0..1] ∈ [0.1000, 0.6000]", entry.text)
+    eq("  [uv∈0..1] ∈ [0.1, 0.6]", entry.text)
   end)
 
   it("两开关全关时与基线一致（0 个 M4 mark）", function()
@@ -263,7 +263,7 @@ describe("shader-peek M4 真实集成（decor + probe + eval + semantics）", fu
     eq(0, #marks)
   end)
 
-  it("真实 parse.scan 端到端验收（parse 未合并时 skip 并打印理由）", function()
+  it("真实 parse.scan 端到端验收（无任何 stub）", function()
     local buf, lines = open_fixture("probe_vars.shader", "shaderlab")
     local target_row = find_row(lines, "_RampBlend * uv.x")
     assert.is_truthy(target_row)
@@ -280,11 +280,7 @@ describe("shader-peek M4 真实集成（decor + probe + eval + semantics）", fu
         break
       end
     end
-
-    if not has_unresolved then
-      print("SKIP: parse.lua 尚未合并 unresolved expr 产出，跳过真实 parse 端到端校验")
-      return
-    end
+    assert.is_true(has_unresolved, "真实 parse.scan 应当产出 unresolved expr item")
 
     sp.render_now(buf, "full")
     local eols, counts = eols_by_row(buf)

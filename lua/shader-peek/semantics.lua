@@ -404,17 +404,28 @@ end
 ---@param lo number
 ---@param hi number
 ---@param precision integer|nil
+---@param trim boolean|nil true 时去掉小数尾部的零（`[0.0000, 1.0000]` → `[0, 1]`）
 ---@return string
-function M.format_interval(lo, hi, precision)
+function M.format_interval(lo, hi, precision, trim)
   local prec = type(precision) == "number" and math.max(0, math.floor(precision)) or 2
   local fmt = "%." .. tostring(prec) .. "f"
   local eps = 0.5 * (10 ^ -prec)
   local nlo = math.abs(lo) < eps and 0 or lo
   local nhi = math.abs(hi) < eps and 0 or hi
-  if lo == hi then
-    return "= " .. string.format(fmt, nlo)
+  local function fmt_bound(x)
+    local s = string.format(fmt, x)
+    if trim then
+      s = s:gsub("0+$", ""):gsub("%.$", "")
+      if s == "-0" then
+        s = "0"
+      end
+    end
+    return s
   end
-  return string.format("∈ [%s, %s]", string.format(fmt, nlo), string.format(fmt, nhi))
+  if nlo == nhi then
+    return "= " .. fmt_bound(nlo)
+  end
+  return "∈ [" .. fmt_bound(nlo) .. ", " .. fmt_bound(nhi) .. "]"
 end
 
 return M
