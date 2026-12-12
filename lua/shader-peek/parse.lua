@@ -106,6 +106,11 @@ function M.health(bufnr)
     return false, "buffer filetype is empty"
   end
 
+  if ft == "wgsl" then
+    local ok, parser = pcall(vim.treesitter.get_parser, bufnr, ft)
+    if ok and parser then return true end
+    return false, "缺少 WGSL 解析器，请运行 :TSInstall wgsl"
+  end
   if ft == "shaderlab" then
     local ok_sl, err_sl = check_lang_health(bufnr, "shaderlab")
     if not ok_sl then
@@ -440,6 +445,30 @@ local function collect_symbols(bufnr, root)
 
   walk(root)
   return env_at
+end
+
+local symbol_cache = {}
+
+local function cached_symbols(bufnr, tree)
+  local tick = vim.api.nvim_buf_get_changedtick(bufnr)
+  local cached = symbol_cache[bufnr]
+  if not cached then
+    vim.api.nvim_create_autocmd("BufWipeout", {
+      buffer = bufnr,
+      once = true,
+      callback = function() symbol_cache[bufnr] = nil end,
+    })
+  end
+  if not cached or cached.tick ~= tick then
+    cached = { tick = tick, trees = {} }
+    symbol_cache[bufnr] = cached
+  end
+  for _, entry in ipairs(cached.trees) do
+    if entry.tree == tree then return entry.env end
+  end
+  local env = collect_symbols(bufnr, tree:root())
+  cached.trees[#cached.trees + 1] = { tree = tree, env = env }
+  return env
 end
 
 local BUILTIN_FREE_CONSTS = {
@@ -1634,11 +1663,16 @@ function M.scan(bufnr, first_row, last_row)
   end
 
   local ft = vim.bo[bufnr].filetype
+  if ft == "wgsl" then return require("shader-peek.wgsl").scan(bufnr, first_row, last_row) end
   local parser = vim.treesitter.get_parser(bufnr, ft)
   if not parser then
     return {}
   end
-  parser:parse(true)
+  if ft == "shaderlab" then
+    parser:parse(true)
+  else
+    parser:parse()
+  end
 
   local line_count = vim.api.nvim_buf_line_count(bufnr)
   local start_row = first_row and math.max(0, first_row - 1) or 0
@@ -1663,7 +1697,7 @@ function M.scan(bufnr, first_row, last_row)
         local root = tree:root()
         local tr_sr, _, tr_er, _ = root:range()
         if tr_er >= start_row and tr_sr < effective_stop then
-          local env_at = collect_symbols(bufnr, root)
+          local env_at = cached_symbols(bufnr, tree)
           collect_shader_lang(bufnr, root, hl_query, start_row, stop_row, items, env_at, project_units)
         end
       end
@@ -1673,7 +1707,7 @@ function M.scan(bufnr, first_row, last_row)
     if query then
       for _, tree in ipairs(parser:trees()) do
         local root = tree:root()
-        local env_at = collect_symbols(bufnr, root)
+        local env_at = cached_symbols(bufnr, tree)
         collect_shader_lang(bufnr, root, query, start_row, stop_row, items, env_at, project_units)
       end
     end

@@ -1171,14 +1171,12 @@ function M.clear(bufnr)
   end
 end
 
-local warned_big = {}
-
 ---渲染。first/last 是 0-indexed 行号，nil 表示整文件。
 ---@param bufnr integer
 ---@param first integer|nil
 ---@param last integer|nil
 ---@return integer marks
-function M.render(bufnr, first, last)
+function M.render(bufnr, first, last, viewport_pass)
   local sp = require("shader-peek")
   local cfg = sp.config
   local ns = sp.ns()
@@ -1187,23 +1185,21 @@ function M.render(bufnr, first, last)
     return 0
   end
 
+  local total = vim.api.nvim_buf_line_count(bufnr)
+  local max_lines = (cfg.limits and cfg.limits.max_lines) or 20000
+  if total > max_lines and not viewport_pass then
+    vim.api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
+    local marks = 0
+    for _, range in ipairs(require("shader-peek.viewport").ranges(bufnr)) do
+      marks = marks + M.render(bufnr, range[1], range[2], true)
+    end
+    return marks
+  end
+
   if first and last then
     vim.api.nvim_buf_clear_namespace(bufnr, ns, first, last + 1)
   else
     vim.api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
-  end
-
-  local total = vim.api.nvim_buf_line_count(bufnr)
-  local max_lines = (cfg.limits and cfg.limits.max_lines) or 20000
-  if total > max_lines then
-    if not warned_big[bufnr] then
-      warned_big[bufnr] = true
-      vim.notify(
-        ("shader-peek: 文件 %d 行超过 limits.max_lines=%d，装饰已关闭"):format(total, max_lines),
-        vim.log.levels.WARN
-      )
-    end
-    return 0
   end
 
   local ok, items = pcall(parse.scan, bufnr, first and (first + 1) or nil, last and (last + 1) or nil)
@@ -1216,7 +1212,7 @@ function M.render(bufnr, first, last)
   end
 
   local same_counts = {}
-  if cfg.features and cfg.features.refactor then
+  if not viewport_pass and cfg.features and cfg.features.refactor then
     local refactor = sp.require_opt("shader-peek.refactor")
     if refactor and type(refactor.count_same_map) == "function" then
       local ok_same, map = pcall(refactor.count_same_map, bufnr)

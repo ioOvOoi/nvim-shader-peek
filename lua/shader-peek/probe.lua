@@ -139,11 +139,11 @@ function M.properties_defaults(bufnr)
   return defaults
 end
 
----汇总当前 buffer 可用的探测输入（config.probe.values -> Unity Properties 默认值）。
----名称匹配区分大小写，只做精确匹配。
+---汇总当前 buffer 可用的基础探测输入（config.probe.values -> Unity Properties 默认值）。
+---名称匹配区分大小写，只做精确匹配。临时覆盖不在此函数里。
 ---@param bufnr integer|nil
 ---@return table<string, number|number[]>
-function M.inputs(bufnr)
+function M.base_inputs(bufnr)
   local cfg = config.get()
   local out = {}
   local probe_cfg = cfg and cfg.probe
@@ -164,6 +164,82 @@ function M.inputs(bufnr)
     out[k] = type(v) == "table" and vim.deepcopy(v) or v
   end
 
+  return out
+end
+
+-- 会话内临时覆盖：来自 lab 面板与预设，不写 config，窗口/预设切换只改这张表。
+local overrides = {}
+
+local function valid_override_value(value)
+  if type(value) == "number" then
+    return value == value and value ~= math.huge and value ~= -math.huge
+  end
+  if type(value) == "table" then
+    if #value == 0 or #value > 4 or not vim.islist(value) then
+      return false
+    end
+    for _, item in ipairs(value) do
+      if type(item) ~= "number" or item ~= item or item == math.huge or item == -math.huge then
+        return false
+      end
+    end
+    return true
+  end
+  return false
+end
+
+---设置单条临时覆盖；value 为 nil 时删除该条。非法值返回 false。
+---@param name string
+---@param value number|number[]|nil
+---@return boolean
+function M.set_override(name, value)
+  if type(name) ~= "string" or not name:match("^[%a_][%w_]*$") then
+    return false
+  end
+  if value == nil then
+    overrides[name] = nil
+    return true
+  end
+  if not valid_override_value(value) then
+    return false
+  end
+  overrides[name] = type(value) == "table" and vim.deepcopy(value) or value
+  return true
+end
+
+---整体替换临时覆盖表；任何条目非法时保留原状态。
+---@param values table<string, number|number[]>
+---@return boolean
+function M.set_overrides(values)
+  if type(values) ~= "table" then
+    return false
+  end
+  for k, v in pairs(values) do
+    if type(k) ~= "string" or not k:match("^[%a_][%w_]*$") or not valid_override_value(v) then
+      return false
+    end
+  end
+  overrides = vim.deepcopy(values)
+  return true
+end
+
+---@return table<string, number|number[]>
+function M.get_overrides()
+  return vim.deepcopy(overrides)
+end
+
+function M.clear_overrides()
+  overrides = {}
+end
+
+---汇总探测输入：基础输入之上再应用临时覆盖（覆盖优先级最高）。
+---@param bufnr integer|nil
+---@return table<string, number|number[]>
+function M.inputs(bufnr)
+  local out = M.base_inputs(bufnr)
+  for k, v in pairs(overrides) do
+    out[k] = type(v) == "table" and vim.deepcopy(v) or v
+  end
   return out
 end
 

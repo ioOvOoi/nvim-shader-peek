@@ -46,10 +46,18 @@ function M.analyze(rgb)
   local hex_linear = to_hex(r, g, b)
   local luminance = 0.2126 * clamp01(r) + 0.7152 * clamp01(g) + 0.0722 * clamp01(b)
 
+  local annotations
+  require('shader-peek.api').each('colors', function(name, result)
+    if type(result) == 'string' then
+      annotations = annotations or {}
+      annotations[name] = result
+    end
+  end, r, g, b, rgb[4])
   return {
     hex_srgb = hex_srgb,
     hex_linear = hex_linear,
     luminance = luminance,
+    annotations = annotations,
   }
 end
 

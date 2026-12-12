@@ -29,7 +29,7 @@ M.defaults = {
     },
     max_assumptions = 3,
   },
-  filetypes = { "hlsl", "glsl", "shaderlab", "gdshader" },
+  filetypes = { "hlsl", "glsl", "shaderlab", "gdshader", "wgsl" },
   color_space = "auto", -- "auto" | "linear" | "srgb"
   bar_scope = "parameters", -- "parameters" | "all"
   color_scope = "constructors", -- "constructors" | "all"
@@ -42,6 +42,7 @@ M.defaults = {
     enable = true,
     adjust_next = "<C-a>",
     adjust_prev = "<C-x>",
+    action = "<C-CR>",
     float_open = "<leader>ss",
     expand_line = "<leader>s<CR>",
     flip_polarity = "<leader>sf",

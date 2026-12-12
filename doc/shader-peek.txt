@@ -30,7 +30,7 @@
       probe = true,
       interval = true,
     },
-    filetypes = { "hlsl", "glsl", "shaderlab", "gdshader" },
+    filetypes = { "hlsl", "glsl", "shaderlab", "gdshader", "wgsl" },
     color_space = "auto", -- "auto" | "linear" | "srgb"
     precision = 4,
     debounce_ms = 120,
@@ -83,6 +83,28 @@
   `<leader>sd`          跳转到引用的 `#define` / `static const` 定义。
 
 命令：
+                                                         *:ShaderPeekPanel*
+  普通模式 <C-CR> 打开上下文工具。keymaps.action 可改键或设为 false。
+  :ShaderPeekPanel  选择可直接运行的工具。以下各项都加 :ShaderPeek 前缀。
+  Params [关键词] / Watch
+      搜索参数、跳转与收藏
+  Color / Tune / Copy / Paste
+      调整颜色和数值，回车应用，Esc 取消
+  Diagnose
+      检查除零、函数定义域和精度
+  Probe / ProbePreset / ProbeRefresh / ProbeRestore
+      编辑输入、切换预设、刷新和恢复
+  Plot x x*x / Sweep pow(x,k) k 1 3 3 / Functions
+      对比字符曲线、扫描参数和查询函数
+  Snapshot A / Compare A current / Restore A
+      保存、比较和恢复会话快照
+  Index / References / Impact
+      查找项目声明、文本引用及 include 影响
+  Inspect / Formula / FormulaCopy / FormulaExtract
+      逐步求值、预览或复制 LaTeX 文本、提取注释公式
+  例如 :ShaderPeekSnapshot A 保存快照，:ShaderPeekCompare A current 比较改动。
+  WGSL 行内显示需安装 wgsl 解析器。公式以 LaTeX 文本显示。
+
                                                          *:ShaderPeekToggle*
   `:ShaderPeekToggle [feature]`
       切换全部或单个 feature（`swatch|bar|eval|adjust|float|curve|refactor`）。

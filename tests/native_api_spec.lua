@@ -1,0 +1,48 @@
+describe('Shader Peek 扩展', function()
+  local api = require('shader-peek.api')
+  local eval = require('shader-peek.eval')
+  local sem = require('shader-peek.semantics')
+
+  it('调用自定义数学函数，卸载后不再识别', function()
+    local remove = api.register('functions', 'scaleUp', function(a, b) return a * b end)
+    assert.equals(6, eval.eval_text('scaleUp(2.0, 3.0)').value)
+    remove()
+    assert.is_nil(eval.eval_text('scaleUp(2.0, 3.0)').value)
+  end)
+
+  it('拒绝非有限数，隔离回调错误', function()
+    for _, fn in ipairs({ function() error('boom') end, function() return math.huge end }) do
+      local remove = api.register('functions', 'badValue', fn)
+      assert.is_nil(eval.eval_text('badValue(2.0)').value)
+      remove()
+    end
+  end)
+
+  it('识别单位和常量，不让旧卸载函数移除新注册项', function()
+    local old = api.register('units', 'px', tostring)
+    local remove = api.register('units', 'px', function(v) return v .. 'px' end)
+    old()
+    assert.equals('3px', sem.format_unit(3, 'px'))
+    remove()
+    local off = api.register('constants', 'answer', function(v) if v == 42 then return '答案' end end)
+    assert.equals('答案', sem.identify_constant(42))
+    off()
+    assert.is_nil(sem.identify_constant(42))
+  end)
+
+  it('保留颜色分析原值并提供自定义标注', function()
+    local remove = api.register('colors', 'alpha', function(_, _, _, alpha) return tostring(alpha) end)
+    local result = require('shader-peek.color').analyze({ 1, 0, 0, 0.5 })
+    assert.equals('0.5', result.annotations.alpha)
+    assert.equals('#ff0000', result.hex_linear)
+    remove()
+  end)
+
+  it('只保留当前缓冲区中有效的参数站点', function()
+    local remove = api.register('parameters', 'custom', function(buf)
+      return { { name = 'Gain', row = 0 }, { name = 'Invalid', row = vim.api.nvim_buf_line_count(buf) } }
+    end)
+    assert.same({ { name = 'Gain', row = 0 } }, api.parameters(0))
+    remove()
+  end)
+end)
