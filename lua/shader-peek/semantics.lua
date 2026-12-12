@@ -199,4 +199,222 @@ function M.freq_info(expr_text, factor, is_time)
   }
 end
 
+local function is_finite(x)
+  return type(x) == "number" and x == x and x ~= math.huge and x ~= -math.huge
+end
+
+local function unpack_iv(iv)
+  if type(iv) == "number" then
+    if not is_finite(iv) then
+      return nil, nil
+    end
+    return iv, iv
+  end
+  if type(iv) ~= "table" then
+    return nil, nil
+  end
+  local lo = iv.lo ~= nil and iv.lo or iv[1]
+  local hi = iv.hi ~= nil and iv.hi or iv[2]
+  if not is_finite(lo) or not is_finite(hi) then
+    return nil, nil
+  end
+  if lo > hi then
+    lo, hi = hi, lo
+  end
+  return lo, hi
+end
+
+local function make_iv(lo, hi)
+  if not is_finite(lo) or not is_finite(hi) then
+    return nil
+  end
+  if lo > hi then
+    lo, hi = hi, lo
+  end
+  return { lo = lo, hi = hi }
+end
+
+---M4 根据标识符名称推导已知值域；未知名称返回 nil（不猜）。
+---@param name string
+---@return { lo: number, hi: number }|nil
+function M.interval_for(name)
+  if type(name) ~= "string" or name == "" then
+    return nil
+  end
+  local lower = name:lower()
+  if name == "uv" or name:match("^uv%d+$") or lower:match("^texcoord") then
+    return { lo = 0, hi = 1 }
+  end
+  if lower:find("ndotl", 1, true) then
+    return { lo = -1, hi = 1 }
+  end
+  if name:match("[Mm]ask$") then
+    return { lo = 0, hi = 1 }
+  end
+  return nil
+end
+
+---M4 一元函数区间传递。
+---@param fn_name string
+---@param iv { lo: number, hi: number }|number[]|number
+---@return { lo: number, hi: number }|nil
+function M.interval_unary(fn_name, iv)
+  local lo, hi = unpack_iv(iv)
+  if not lo then
+    return nil
+  end
+
+  if fn_name == "saturate" then
+    return make_iv(math.max(0, math.min(1, lo)), math.max(0, math.min(1, hi)))
+  elseif fn_name == "step" or fn_name == "frac" or fn_name == "fract" or fn_name == "smoothstep" then
+    return { lo = 0, hi = 1 }
+  elseif fn_name == "abs" then
+    if lo >= 0 then
+      return make_iv(lo, hi)
+    elseif hi <= 0 then
+      return make_iv(-hi, -lo)
+    end
+    return make_iv(0, math.max(-lo, hi))
+  elseif fn_name == "sin" or fn_name == "cos" then
+    return { lo = -1, hi = 1 }
+  elseif fn_name == "exp" then
+    return make_iv(math.exp(lo), math.exp(hi))
+  elseif fn_name == "exp2" then
+    return make_iv(2.0 ^ lo, 2.0 ^ hi)
+  elseif fn_name == "log" then
+    if lo <= 0 then
+      return nil
+    end
+    return make_iv(math.log(lo), math.log(hi))
+  elseif fn_name == "log2" then
+    if lo <= 0 then
+      return nil
+    end
+    local ln2 = math.log(2)
+    return make_iv(math.log(lo) / ln2, math.log(hi) / ln2)
+  elseif fn_name == "log10" then
+    if lo <= 0 then
+      return nil
+    end
+    return make_iv(math.log10(lo), math.log10(hi))
+  elseif fn_name == "sqrt" then
+    if lo < 0 then
+      return nil
+    end
+    return make_iv(math.sqrt(lo), math.sqrt(hi))
+  elseif fn_name == "floor" then
+    return make_iv(math.floor(lo), math.floor(hi))
+  elseif fn_name == "ceil" then
+    return make_iv(math.ceil(lo), math.ceil(hi))
+  elseif fn_name == "round" then
+    local r_lo = lo >= 0 and math.floor(lo + 0.5) or math.ceil(lo - 0.5)
+    local r_hi = hi >= 0 and math.floor(hi + 0.5) or math.ceil(hi - 0.5)
+    return make_iv(r_lo, r_hi)
+  elseif fn_name == "trunc" then
+    local t_lo = lo >= 0 and math.floor(lo) or math.ceil(lo)
+    local t_hi = hi >= 0 and math.floor(hi) or math.ceil(hi)
+    return make_iv(t_lo, t_hi)
+  elseif fn_name == "radians" then
+    local k = math.pi / 180.0
+    return make_iv(lo * k, hi * k)
+  elseif fn_name == "degrees" then
+    local k = 180.0 / math.pi
+    return make_iv(lo * k, hi * k)
+  elseif fn_name == "sign" then
+    local s_lo = lo > 0 and 1 or (lo < 0 and -1 or 0)
+    local s_hi = hi > 0 and 1 or (hi < 0 and -1 or 0)
+    return make_iv(s_lo, s_hi)
+  elseif fn_name == "-" or fn_name == "neg" then
+    return make_iv(-hi, -lo)
+  end
+
+  return nil
+end
+
+---M4 二元运算区间算术；除数为含 0 区间时返回 nil。
+---@param op string
+---@param a { lo: number, hi: number }|number[]|number
+---@param b { lo: number, hi: number }|number[]|number
+---@return { lo: number, hi: number }|nil
+function M.interval_binary(op, a, b)
+  local alo, ahi = unpack_iv(a)
+  local blo, bhi = unpack_iv(b)
+  if not alo or not blo then
+    return nil
+  end
+
+  if op == "+" then
+    return make_iv(alo + blo, ahi + bhi)
+  elseif op == "-" then
+    return make_iv(alo - bhi, ahi - blo)
+  elseif op == "*" then
+    local p1, p2, p3, p4 = alo * blo, alo * bhi, ahi * blo, ahi * bhi
+    return make_iv(math.min(p1, p2, p3, p4), math.max(p1, p2, p3, p4))
+  elseif op == "/" then
+    if blo <= 0 and bhi >= 0 then
+      return nil
+    end
+    local q1, q2, q3, q4 = alo / blo, alo / bhi, ahi / blo, ahi / bhi
+    return make_iv(math.min(q1, q2, q3, q4), math.max(q1, q2, q3, q4))
+  elseif op == "min" then
+    return make_iv(math.min(alo, blo), math.min(ahi, bhi))
+  elseif op == "max" then
+    return make_iv(math.max(alo, blo), math.max(ahi, bhi))
+  elseif op == "pow" then
+    if blo == bhi then
+      local p = blo
+      if p == 0 then
+        if alo <= 0 and ahi >= 0 then
+          return nil
+        end
+        return { lo = 1, hi = 1 }
+      end
+      if alo > 0 or (alo >= 0 and p > 0) then
+        if p > 0 then
+          return make_iv(alo ^ p, ahi ^ p)
+        end
+        if alo <= 0 then
+          return nil
+        end
+        return make_iv(ahi ^ p, alo ^ p)
+      end
+      if p > 0 and p == math.floor(p) then
+        if p % 2 == 1 then
+          return make_iv(alo ^ p, ahi ^ p)
+        elseif ahi <= 0 then
+          return make_iv(ahi ^ p, alo ^ p)
+        else
+          return make_iv(0, math.max(alo ^ p, ahi ^ p))
+        end
+      end
+      return nil
+    elseif alo == ahi and alo > 0 then
+      if alo >= 1 then
+        return make_iv(alo ^ blo, alo ^ bhi)
+      end
+      return make_iv(alo ^ bhi, alo ^ blo)
+    end
+    return nil
+  end
+
+  return nil
+end
+
+---M4 格式化区间文本；`lo == hi` 时返回 `"= 0.50"`。
+---@param lo number
+---@param hi number
+---@param precision integer|nil
+---@return string
+function M.format_interval(lo, hi, precision)
+  local prec = type(precision) == "number" and math.max(0, math.floor(precision)) or 2
+  local fmt = "%." .. tostring(prec) .. "f"
+  local eps = 0.5 * (10 ^ -prec)
+  local nlo = math.abs(lo) < eps and 0 or lo
+  local nhi = math.abs(hi) < eps and 0 or hi
+  if lo == hi then
+    return "= " .. string.format(fmt, nlo)
+  end
+  return string.format("∈ [%s, %s]", string.format(fmt, nlo), string.format(fmt, nhi))
+end
+
 return M
